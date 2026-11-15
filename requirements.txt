@@ -1,7 +1,8 @@
 # Core Telegram Bot & Video Processing Dependencies
 aiogram==3.31.0
-yt-dlp==2026.8.19
+yt-dlp>=2026.10.26
 yt-dlp-ejs==0.8.0
+curl-cffi>=0.17.0
 deno==2.9.7
 python-dotenv==1.2.4
 psutil==7.2.2
