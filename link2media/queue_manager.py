@@ -38,8 +38,41 @@ class QueueManager:
         self.user_to_job: Dict[int, str] = {}  # user_id -> job_id
         self.sessions: Dict[str, UserSession] = {}  # session_id -> UserSession
         self.text_sessions: Dict[str, TextSession] = {}  # session_id -> TextSession
-        self._waiting_count = 0
         self._lock = asyncio.Lock()
+
+    @property
+    def active_count(self) -> int:
+        """Total number of currently running and queued jobs."""
+        return len(self.active_jobs)
+
+    @property
+    def waiting_count(self) -> int:
+        """Number of jobs currently waiting for a concurrency slot."""
+        return max(0, len(self.active_jobs) - self.settings.max_concurrent_jobs)
+
+    def _prune_stale_jobs_locked(self) -> None:
+        """Remove finished or timed-out jobs that failed to unregister cleanly."""
+        now = time.time()
+        max_age = self.settings.job_timeout + 120
+        stale_ids = [
+            jid
+            for jid, job in self.active_jobs.items()
+            if (job.task is not None and job.task.done())
+            or (now - job.created_at > max_age)
+        ]
+        for jid in stale_ids:
+            job = self.active_jobs.pop(jid, None)
+            if job:
+                if self.user_to_job.get(job.user_id) == jid:
+                    self.user_to_job.pop(job.user_id, None)
+                if job.temp_dir:
+                    self.clean_job_dir(job.temp_dir)
+                logger.warning(
+                    "Pruned stale job %s for user %s (age=%.0fs)",
+                    jid,
+                    job.user_id,
+                    now - job.created_at,
+                )
 
     def cleanup_stale_directories(self) -> None:
         """Clean all lingering job directories on bot startup or restart."""
@@ -107,26 +140,32 @@ class QueueManager:
     async def can_enqueue(self, user_id: int) -> tuple[bool, Optional[str]]:
         """Check if user is allowed to submit a new job."""
         async with self._lock:
+            self._prune_stale_jobs_locked()
             if user_id in self.user_to_job:
                 return False, "busy_user"
-            if self._waiting_count >= self.settings.max_queue_size:
+            max_total_jobs = self.settings.max_concurrent_jobs + self.settings.max_queue_size
+            if len(self.active_jobs) >= max_total_jobs:
                 return False, "queue_full"
             return True, None
 
     async def register_job(self, job: ActiveJob) -> bool:
         async with self._lock:
+            self._prune_stale_jobs_locked()
             if job.user_id in self.user_to_job:
+                return False
+            max_total_jobs = self.settings.max_concurrent_jobs + self.settings.max_queue_size
+            if len(self.active_jobs) >= max_total_jobs:
                 return False
             self.active_jobs[job.job_id] = job
             self.user_to_job[job.user_id] = job.job_id
-            self._waiting_count += 1
             return True
 
     async def unregister_job(self, job_id: str) -> None:
         async with self._lock:
             job = self.active_jobs.pop(job_id, None)
             if job:
-                self.user_to_job.pop(job.user_id, None)
+                if self.user_to_job.get(job.user_id) == job_id:
+                    self.user_to_job.pop(job.user_id, None)
                 if job.temp_dir:
                     self.clean_job_dir(job.temp_dir)
 
@@ -141,9 +180,15 @@ class QueueManager:
                 job.cancel_event.set()
                 if job.task and not job.task.done():
                     job.task.cancel()
+                else:
+                    # Clean up immediately if no live task will run the finally block
+                    self.active_jobs.pop(job_id, None)
+                    if self.user_to_job.get(user_id) == job_id:
+                        self.user_to_job.pop(user_id, None)
                 if job.temp_dir:
                     self.clean_job_dir(job.temp_dir)
                 return True
+            self.user_to_job.pop(user_id, None)
             return False
 
     def get_queue_position(self, job_id: str) -> int:

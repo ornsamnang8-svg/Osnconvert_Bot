@@ -7,6 +7,8 @@ and error messages only mention the variable name.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import re
 import shutil
@@ -59,6 +61,43 @@ def _get_float(name: str, default: float, *, minimum: float = 0.0) -> float:
     if value < minimum:
         raise ConfigError(f"{name} must be at least {minimum}.")
     return value
+
+
+def _get_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _resolve_cookies_file(data_dir: Path) -> str | None:
+    """Resolve optional yt-dlp cookies from file path or base64 env variable."""
+    explicit_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if explicit_path:
+        candidate = Path(explicit_path).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+
+    cookies_b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    if cookies_b64:
+        try:
+            decoded = base64.b64decode(cookies_b64)
+            cache_dir = data_dir / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cookies_path = cache_dir / "ytdlp_cookies.txt"
+            cookies_path.write_bytes(decoded)
+            try:
+                os.chmod(cookies_path, 0o600)
+            except OSError:
+                pass
+            return str(cookies_path)
+        except (binascii.Error, ValueError, OSError):
+            return None
+    return None
 
 
 def _parse_user_ids(raw: str) -> frozenset[int]:
@@ -136,6 +175,9 @@ class Settings:
     deno_path: str | None = None
     log_level: str = "INFO"
     gemini_api_key: str | None = field(default=None, repr=False)
+    ytdlp_force_ipv4: bool = True
+    ytdlp_proxy: str | None = field(default=None, repr=False)
+    ytdlp_cookies_file: str | None = field(default=None, repr=False)
 
     def worker_limits(self) -> dict:
         """Plain-data limits passed to worker processes (no secrets)."""
@@ -222,4 +264,7 @@ def load_settings(env_file: str | os.PathLike | None = None, *,
         deno_path=deno,
         log_level=log_level,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip() or None,
+        ytdlp_force_ipv4=_get_bool("YTDLP_FORCE_IPV4", True),
+        ytdlp_proxy=os.getenv("YTDLP_PROXY", "").strip() or None,
+        ytdlp_cookies_file=_resolve_cookies_file(data_dir),
     )

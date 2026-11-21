@@ -138,6 +138,10 @@ TEXTS: dict[str, dict[str, str]] = {
             "or not a video post."
         ),
         "err_rate_limited": "🚦 The website is limiting requests right now. Please try again later.",
+        "err_blocked": (
+            "🚫 The website temporarily blocked this download request (HTTP 403). "
+            "Please try again in a moment or choose a lower quality."
+        ),
         "err_internal": "⚠️ Something went wrong. Please try again later.",
         "err_upload": "📤 Telegram rejected the upload. Please try again or choose a lower quality.",
         "private_chat_only": "Please message me in a private chat.",
@@ -257,6 +261,10 @@ TEXTS: dict[str, dict[str, str]] = {
             "ឬមិនមែនជាប្រកាសវីដេអូ។"
         ),
         "err_rate_limited": "🚦 គេហទំព័រកំពុងកំណត់ចំនួនសំណើ។ សូមព្យាយាមម្តងទៀតពេលក្រោយ។",
+        "err_blocked": (
+            "🚫 គេហទំព័របានរារាំងសំណើទាញយកនេះបណ្តោះអាសន្ន (HTTP 403)។ "
+            "សូមព្យាយាមម្តងទៀតបន្តិចក្រោយ ឬជ្រើសរើសគុណភាពទាបជាងនេះ។"
+        ),
         "err_internal": "⚠️ មានបញ្ហាអ្វីមួយកើតឡើង។ សូមព្យាយាមម្តងទៀតពេលក្រោយ។",
         "err_upload": "📤 Telegram បដិសេធការផ្ញើឯកសារ។ សូមព្យាយាមម្តងទៀត ឬជ្រើសគុណភាពទាបជាង។",
         "private_chat_only": "សូមផ្ញើសារមកខ្ញុំក្នុងការជជែកឯកជន។",

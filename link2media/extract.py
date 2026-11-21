@@ -14,17 +14,62 @@ import yt_dlp
 
 from .config import Settings
 from .models import AudioOption, MediaInfo, VideoQualityOption
+from .security import normalize_media_url
 
 logger = logging.getLogger(__name__)
 
 STANDARD_HEIGHT_TIERS = [1080, 720, 480, 360, 240, 144]
 
+# Fallback YouTube extractor_args profiles when default client gets 403/bot-blocked on cloud IPs
+YOUTUBE_FALLBACK_EXTRACTOR_ARGS: List[Dict[str, Any]] = [
+    {"youtube": {"player_client": ["android_vr", "tv", "web_safari"]}},
+    {"youtube": {"player_client": ["ios", "mweb", "tv_embedded"]}},
+]
+
+
+def is_retryable_ytdlp_error(error_msg: str) -> bool:
+    """Return True if a yt-dlp error may succeed with a fallback client or format."""
+    msg = error_msg.lower()
+    return any(
+        k in msg
+        for k in (
+            "403",
+            "forbidden",
+            "sign in",
+            "not a bot",
+            "confirm you",
+            "requested format",
+            "unable to extract",
+            "http error 400",
+            "http error 5",
+            "empty",
+            "connection",
+            "timeout",
+            "remote end closed",
+        )
+    )
+
 
 def classify_yt_dlp_error(error_msg: str) -> str:
     """Map yt-dlp raw error strings to i18n error keys."""
     msg = error_msg.lower()
-    if any(k in msg for k in ("login", "sign in", "private video", "requires authentication", "account")):
+    if any(
+        k in msg
+        for k in (
+            "login",
+            "sign in",
+            "private video",
+            "requires authentication",
+            "account",
+            "not a bot",
+            "cookies",
+            "age-restricted",
+            "confirm your age",
+        )
+    ):
         return "err_login_required"
+    if any(k in msg for k in ("http error 403", "403: forbidden", "forbidden")):
+        return "err_blocked"
     if any(k in msg for k in ("unavailable", "deleted", "not found", "does not exist", "removed")):
         return "err_unavailable"
     if any(k in msg for k in ("geo", "country", "region", "not available in")):
@@ -72,7 +117,7 @@ def _estimate_video_size(
     return None
 
 
-def _build_ydl_opts(settings: Settings, custom_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _build_ydl_opts(settings: Optional[Settings], custom_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Create default safe yt-dlp options dictionary."""
     opts: Dict[str, Any] = {
         "quiet": True,
@@ -80,14 +125,26 @@ def _build_ydl_opts(settings: Settings, custom_opts: Optional[Dict[str, Any]] = 
         "noplaylist": True,
         "extract_flat": False,
         "socket_timeout": 20,
-        "cachedir": str(settings.cache_dir),
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
     }
 
-    if settings.deno_path:
-        opts["js_runtimes"] = {"deno": {"path": settings.deno_path}}
-
-    if settings.ffmpeg_path:
-        opts["ffmpeg_location"] = settings.ffmpeg_path
+    if settings is not None:
+        opts["cachedir"] = str(settings.cache_dir)
+        if settings.ytdlp_force_ipv4:
+            # Force IPv4 egress (critical on Railway where ipv6EgressEnabled=false)
+            opts["source_address"] = "0.0.0.0"
+        if settings.deno_path:
+            opts["js_runtimes"] = {"deno": {"path": settings.deno_path}}
+        if settings.ffmpeg_path:
+            opts["ffmpeg_location"] = settings.ffmpeg_path
+        if settings.ytdlp_proxy:
+            opts["proxy"] = settings.ytdlp_proxy
+        if settings.ytdlp_cookies_file and os.path.isfile(settings.ytdlp_cookies_file):
+            opts["cookiefile"] = settings.ytdlp_cookies_file
+    else:
+        opts["source_address"] = "0.0.0.0"
 
     if custom_opts:
         opts.update(custom_opts)
@@ -96,38 +153,58 @@ def _build_ydl_opts(settings: Settings, custom_opts: Optional[Dict[str, Any]] = 
 
 def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional[MediaInfo], Optional[str], Optional[str]]:
     """Synchronous extraction worker run inside thread pool."""
-    ydl_opts = _build_ydl_opts(settings)
+    target_url = normalize_media_url(url)
+    attempt_extras: List[Optional[Dict[str, Any]]] = [None]
+    if platform == "YouTube":
+        for ext_args in YOUTUBE_FALLBACK_EXTRACTOR_ARGS:
+            attempt_extras.append({"extractor_args": ext_args})
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except yt_dlp.utils.DownloadError as exc:
-        msg = str(exc)
-        logger.warning("yt-dlp extraction failed for %s: %s", url, msg)
-        key = classify_yt_dlp_error(msg)
-        return None, key, msg
-    except Exception as exc:
-        logger.exception("Unexpected error in yt-dlp extraction: %s", exc)
-        return None, "err_internal", str(exc)
+    info: Optional[Dict[str, Any]] = None
+    last_error_msg = ""
+
+    for idx, extra in enumerate(attempt_extras):
+        ydl_opts = _build_ydl_opts(settings, extra)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(target_url, download=False)
+            break
+        except yt_dlp.utils.DownloadError as exc:
+            last_error_msg = str(exc)
+            logger.warning(
+                "yt-dlp extraction attempt %d/%d failed for %s: %s",
+                idx + 1,
+                len(attempt_extras),
+                target_url,
+                last_error_msg,
+            )
+            if idx + 1 < len(attempt_extras) and is_retryable_ytdlp_error(last_error_msg):
+                continue
+            key = classify_yt_dlp_error(last_error_msg)
+            return None, key, last_error_msg
+        except Exception as exc:
+            logger.exception("Unexpected error in yt-dlp extraction: %s", exc)
+            return None, "err_internal", str(exc)
 
     if not info:
+        logger.warning("yt-dlp returned empty info for %s", target_url)
         return None, "err_unsupported", "No info returned"
 
     # Reject playlist/multi-entry
     if info.get("_type") == "playlist" or (info.get("entries") and len(info.get("entries", [])) > 1):
+        logger.info("Rejected multi-entry playlist URL: %s", target_url)
         return None, "err_playlist", "Link contains multiple videos / playlist"
 
     # In case a single-entry playlist wraps the video
     if info.get("entries") and len(info["entries"]) == 1:
         info = info["entries"][0]
 
-    # Check live streams
+    # Reject actively live or upcoming streams, but allow finished archived VODs (was_live=True)
     is_live = bool(
         info.get("is_live")
-        or info.get("was_live")
         or info.get("live_status") in ("is_live", "is_upcoming", "post_live")
     )
     if is_live:
+        logger.info("Rejected active live stream URL: %s (live_status=%s)", target_url, info.get("live_status"))
         return None, "err_live", "Live stream detected"
 
     # Check duration limit
@@ -138,6 +215,7 @@ def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional
         else None
     )
     if duration and duration > settings.max_duration_seconds:
+        logger.info("Rejected too-long video (%ds > %ds): %s", duration, settings.max_duration_seconds, target_url)
         return None, "err_too_long", f"Duration {duration}s > {settings.max_duration_seconds}s"
 
     raw_formats = info.get("formats") or []
@@ -163,6 +241,7 @@ def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional
     # Analyze video formats and tiers up to 1080p
     video_formats = [f for f in raw_formats if f.get("vcodec") and f.get("vcodec") != "none"]
     if not video_formats and not raw_formats:
+        logger.warning("No downloadable formats found for %s", target_url)
         return None, "err_no_formats", "No formats found"
 
     # Collect available heights
@@ -299,14 +378,16 @@ async def extract_media_info(
         return None, "err_internal", str(exc)
 
 
-def _extract_transcript_sync(url: str) -> Optional[str]:
+def _extract_transcript_sync(url: str, settings: Optional[Settings] = None) -> Optional[str]:
     """Download and clean subtitles/closed captions for a video URL."""
+    target_url = normalize_media_url(url)
     with tempfile.TemporaryDirectory() as tmpdir:
-        with yt_dlp.YoutubeDL({"skip_download": True, "quiet": True, "no_warnings": True}) as ydl:
+        base_opts = _build_ydl_opts(settings, {"skip_download": True})
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
             try:
-                info = ydl.extract_info(url, download=False)
+                info = ydl.extract_info(target_url, download=False)
             except Exception as exc:
-                logger.warning("Failed to extract info for transcript from %s: %s", url, exc)
+                logger.warning("Failed to extract info for transcript from %s: %s", target_url, exc)
                 return None
 
         if not info:
@@ -327,20 +408,21 @@ def _extract_transcript_sync(url: str) -> Optional[str]:
         if not target_lang:
             target_lang = all_langs[0]
 
-        opts = {
-            "skip_download": True,
-            "writesubtitles": True,
-            "writeautomaticsub": True,
-            "subtitleslangs": [target_lang],
-            "outtmpl": os.path.join(tmpdir, "%(id)s.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-        }
+        opts = _build_ydl_opts(
+            settings,
+            {
+                "skip_download": True,
+                "writesubtitles": True,
+                "writeautomaticsub": True,
+                "subtitleslangs": [target_lang],
+                "outtmpl": os.path.join(tmpdir, "%(id)s.%(ext)s"),
+            },
+        )
         with yt_dlp.YoutubeDL(opts) as ydl:
             try:
-                ydl.download([url])
+                ydl.download([target_url])
             except Exception as exc:
-                logger.warning("Error downloading subtitle for %s: %s", url, exc)
+                logger.warning("Error downloading subtitle for %s: %s", target_url, exc)
 
         files = [f for f in os.listdir(tmpdir) if f.endswith((".vtt", ".srt", ".ttml"))]
         if not files:
@@ -362,30 +444,52 @@ def _extract_transcript_sync(url: str) -> Optional[str]:
         return transcript or None
 
 
-def extract_audio_for_transcription_sync(url: str) -> Optional[bytes]:
+def extract_audio_for_transcription_sync(url: str, settings: Optional[Settings] = None) -> Optional[bytes]:
     """Download low-bitrate compressed audio stream for AI transcription."""
+    target_url = normalize_media_url(url)
+    ffmpeg_bin = (settings.ffmpeg_path if settings and settings.ffmpeg_path else "ffmpeg")
     with tempfile.TemporaryDirectory() as tmpdir:
-        opts = {
-            "format": "ba/b",
-            "outtmpl": os.path.join(tmpdir, "audio.%(ext)s"),
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "32",
-            }],
-            "postprocessor_args": [
-                "-ar", "16000",
-                "-ac", "1",
-            ],
-            "quiet": True,
-            "no_warnings": True,
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            try:
-                ydl.download([url])
-            except Exception as exc:
-                logger.warning("Failed to download audio for transcription from %s: %s", url, exc)
-                return None
+        attempt_extras: List[Optional[Dict[str, Any]]] = [None]
+        for ext_args in YOUTUBE_FALLBACK_EXTRACTOR_ARGS:
+            attempt_extras.append({"extractor_args": ext_args})
+
+        downloaded_ok = False
+        for idx, extra in enumerate(attempt_extras):
+            custom: Dict[str, Any] = {
+                "format": "ba/b",
+                "outtmpl": os.path.join(tmpdir, "audio.%(ext)s"),
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "32",
+                }],
+                "postprocessor_args": [
+                    "-ar", "16000",
+                    "-ac", "1",
+                ],
+            }
+            if extra:
+                custom.update(extra)
+            opts = _build_ydl_opts(settings, custom)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                try:
+                    ydl.download([target_url])
+                    downloaded_ok = True
+                    break
+                except Exception as exc:
+                    msg = str(exc)
+                    logger.warning(
+                        "Failed to download audio for transcription (attempt %d/%d) from %s: %s",
+                        idx + 1,
+                        len(attempt_extras),
+                        target_url,
+                        msg,
+                    )
+                    if not is_retryable_ytdlp_error(msg):
+                        break
+
+        if not downloaded_ok:
+            return None
 
         files = [f for f in os.listdir(tmpdir) if f.endswith(".mp3")]
         if not files:
@@ -399,7 +503,7 @@ def extract_audio_for_transcription_sync(url: str) -> Optional[bytes]:
             try:
                 import subprocess
                 subprocess.run(
-                    ["ffmpeg", "-y", "-i", target, "-t", "5400", "-ar", "16000", "-ac", "1", "-b:a", "16k", compressed_target],
+                    [ffmpeg_bin, "-y", "-i", target, "-t", "5400", "-ar", "16000", "-ac", "1", "-b:a", "16k", compressed_target],
                     check=True,
                     capture_output=True,
                 )
@@ -416,12 +520,17 @@ def extract_audio_for_transcription_sync(url: str) -> Optional[bytes]:
             return f.read()
 
 
-async def extract_video_transcript(url: str, api_key: Optional[str] = None, timeout: int = 180) -> Optional[str]:
+async def extract_video_transcript(
+    url: str,
+    api_key: Optional[str] = None,
+    timeout: int = 180,
+    settings: Optional[Settings] = None,
+) -> Optional[str]:
     """Asynchronously extract video spoken transcript from subtitles or via AI audio transcription."""
     # 1. Try subtitles first (fastest, supports any video length including 10+ hours)
     try:
         transcript = await asyncio.wait_for(
-            asyncio.to_thread(_extract_transcript_sync, url),
+            asyncio.to_thread(_extract_transcript_sync, url, settings),
             timeout=25,
         )
         if transcript:
@@ -433,7 +542,7 @@ async def extract_video_transcript(url: str, api_key: Optional[str] = None, time
     if api_key:
         try:
             audio_bytes = await asyncio.wait_for(
-                asyncio.to_thread(extract_audio_for_transcription_sync, url),
+                asyncio.to_thread(extract_audio_for_transcription_sync, url, settings),
                 timeout=120,
             )
             if audio_bytes:

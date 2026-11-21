@@ -8,6 +8,7 @@ import uuid
 from typing import Optional
 
 from aiogram import Bot, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from ..ai_service import (
@@ -103,15 +104,29 @@ async def run_job_pipeline(
                 )
             finally:
                 progress_task.cancel()
+                try:
+                    await progress_task
+                except asyncio.CancelledError:
+                    pass
 
             if job.cancel_event.is_set() or not res.success:
                 err_k = res.error_key or "err_internal"
-                err_text = t(lang, err_k)
                 if res.error_key == "err_too_large" and res.file_size_bytes:
                     mb = res.file_size_bytes / 1_000_000
                     max_mb = settings.max_upload_bytes / 1_000_000
                     err_text = t(lang, "err_too_large", size_mb=f"{mb:.1f}", max_mb=int(max_mb))
+                elif res.error_key == "err_too_long":
+                    err_text = t(lang, "err_too_long", max_minutes=settings.max_duration_seconds // 60)
+                else:
+                    err_text = t(lang, err_k)
 
+                logger.warning(
+                    "Job %s ended without upload (chat=%s, key=%s, detail=%s)",
+                    job.job_id,
+                    job.chat_id,
+                    err_k,
+                    res.error_detail,
+                )
                 await updater.update(f"{t(lang, 'status_failed')}\n\n{err_text}", force=True)
                 return
 
@@ -127,31 +142,36 @@ async def run_job_pipeline(
 
             assert res.file_path is not None
             logger.info("Uploading %s (%s bytes) to chat %s...", target_type, res.file_size_bytes, job.chat_id)
-            if target_type == "video":
-                v_file = FSInputFile(str(res.file_path))
-                th_file = FSInputFile(str(res.thumbnail_path)) if res.thumbnail_path else None
-                await bot.send_video(
-                    chat_id=job.chat_id,
-                    video=v_file,
-                    duration=res.duration_seconds,
-                    width=res.width,
-                    height=res.height,
-                    thumbnail=th_file,
-                    caption=caption,
-                    supports_streaming=True,
-                    request_timeout=300,
-                )
-            else:
-                a_file = FSInputFile(str(res.file_path))
-                await bot.send_audio(
-                    chat_id=job.chat_id,
-                    audio=a_file,
-                    duration=res.duration_seconds,
-                    title=res.title,
-                    performer=session.media_info.uploader,
-                    caption=caption,
-                    request_timeout=300,
-                )
+            try:
+                if target_type == "video":
+                    v_file = FSInputFile(str(res.file_path))
+                    th_file = FSInputFile(str(res.thumbnail_path)) if res.thumbnail_path else None
+                    await bot.send_video(
+                        chat_id=job.chat_id,
+                        video=v_file,
+                        duration=res.duration_seconds,
+                        width=res.width,
+                        height=res.height,
+                        thumbnail=th_file,
+                        caption=caption,
+                        supports_streaming=True,
+                        request_timeout=300,
+                    )
+                else:
+                    a_file = FSInputFile(str(res.file_path))
+                    await bot.send_audio(
+                        chat_id=job.chat_id,
+                        audio=a_file,
+                        duration=res.duration_seconds,
+                        title=res.title,
+                        performer=session.media_info.uploader,
+                        caption=caption,
+                        request_timeout=300,
+                    )
+            except (TelegramNetworkError, TelegramBadRequest) as exc:
+                logger.error("Telegram upload failed for job %s (chat %s): %s", job.job_id, job.chat_id, exc)
+                await updater.update(f"{t(lang, 'status_failed')}\n\n{t(lang, 'err_upload')}", force=True)
+                return
 
             logger.info("Successfully uploaded %s to chat %s", target_type, job.chat_id)
 
@@ -262,6 +282,7 @@ async def handle_callback_query(
             session.media_info.transcript = await extract_video_transcript(
                 session.media_info.url,
                 api_key=settings.gemini_api_key,
+                settings=settings,
             )
 
         if action_val == "tr":
@@ -306,9 +327,9 @@ async def handle_callback_query(
             if query.message:
                 await query.message.edit_text(chunks[0], parse_mode="HTML")
                 for chunk in chunks[1:-1]:
-                    await query.message.reply_text(chunk, parse_mode="HTML")
+                    await query.message.reply(chunk, parse_mode="HTML")
                 if len(chunks) > 1:
-                    await query.message.reply_text(chunks[-1], reply_markup=back_kb, parse_mode="HTML")
+                    await query.message.reply(chunks[-1], reply_markup=back_kb, parse_mode="HTML")
         return
 
     # 2. Main menu choices
@@ -367,6 +388,10 @@ async def handle_callback_query(
             return
 
     # 3. Start download job (Video Quality or Audio Quality)
+    if prefix not in ("vq", "aq"):
+        await query.answer(t(lang, "expired_button"), show_alert=True)
+        return
+
     target_type = "video" if prefix == "vq" else "audio"
     target_option = None
 

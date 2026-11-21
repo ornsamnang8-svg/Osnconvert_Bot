@@ -20,9 +20,14 @@ from .convert import (
     extract_thumbnail_jpg,
     probe_file,
 )
-from .extract import _build_ydl_opts, classify_yt_dlp_error
+from .extract import (
+    YOUTUBE_FALLBACK_EXTRACTOR_ARGS,
+    _build_ydl_opts,
+    classify_yt_dlp_error,
+    is_retryable_ytdlp_error,
+)
 from .models import DownloadResult, JobProgress
-from .security import sanitize_filename
+from .security import identify_platform, normalize_media_url, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -41,67 +46,132 @@ def run_download_sync(
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Path:
     """
-    Run yt-dlp download synchronously with progress hook and size limiter.
+    Run yt-dlp download synchronously with progress hook, size limiter,
+    and automatic fallback retries on HTTP 403 / YouTube client errors.
     Returns path of downloaded file.
     """
-    downloaded_file: Optional[Path] = None
+    from urllib.parse import urlparse
 
-    def _hook(d: Dict[str, Any]) -> None:
-        if cancel_check and cancel_check():
-            raise DownloadAborted("Cancelled by user")
+    target_url = normalize_media_url(url)
+    platform = identify_platform(urlparse(target_url).hostname or "")
+    is_audio_only = format_selector.strip().startswith("bestaudio")
 
-        # Disk space check
-        if not check_free_space(temp_dir, settings.min_free_disk_bytes):
-            raise DownloadAborted("Server disk space low")
+    # Build ordered attempt plans: default first, then YouTube fallback clients + progressive fallback
+    attempts: list[tuple[str, Optional[Dict[str, Any]]]] = [(format_selector, None)]
+    if platform == "YouTube":
+        for ext_args in YOUTUBE_FALLBACK_EXTRACTOR_ARGS:
+            attempts.append((format_selector, {"extractor_args": ext_args}))
+        # Final fallback: relaxed format selector (progressive/HLS avoids some SABR/DASH 403s)
+        fallback_fmt = "bestaudio/best" if is_audio_only else "best[height<=720][ext=mp4]/best[ext=mp4]/best"
+        attempts.append((fallback_fmt, {"extractor_args": YOUTUBE_FALLBACK_EXTRACTOR_ARGS[0]}))
+    else:
+        fallback_fmt = "bestaudio/best" if is_audio_only else "best[ext=mp4]/best"
+        if fallback_fmt != format_selector:
+            attempts.append((fallback_fmt, None))
 
-        status = d.get("status")
-        if status == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            downloaded = d.get("downloaded_bytes") or 0
+    last_download_err: Optional[Exception] = None
 
-            # Guard against exceeding max download bytes
-            if downloaded > settings.max_download_bytes:
-                raise DownloadAborted(
-                    f"Download exceeded size budget ({downloaded} > {settings.max_download_bytes})"
-                )
+    for idx, (fmt_sel, extra_opts) in enumerate(attempts):
+        downloaded_file: Optional[Path] = None
 
-            if total > 0 and progress_callback:
-                pct = round((downloaded / total) * 100, 1)
-                progress_callback(pct)
+        def _hook(d: Dict[str, Any]) -> None:
+            nonlocal downloaded_file
+            if cancel_check and cancel_check():
+                raise DownloadAborted("Cancelled by user")
 
-        elif status == "finished":
-            fn = d.get("filename")
-            if fn:
-                nonlocal downloaded_file
-                downloaded_file = Path(fn)
-                if progress_callback:
-                    progress_callback(100.0)
+            # Disk space check
+            if not check_free_space(temp_dir, settings.min_free_disk_bytes):
+                raise DownloadAborted("Server disk space low")
 
-    ydl_opts = _build_ydl_opts(
-        settings,
-        {
-            "format": format_selector,
+            status = d.get("status")
+            if status == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+
+                # Guard against exceeding max download bytes
+                if downloaded > settings.max_download_bytes:
+                    raise DownloadAborted(
+                        f"Download exceeded size budget ({downloaded} > {settings.max_download_bytes})"
+                    )
+
+                if total > 0 and progress_callback:
+                    pct = round((downloaded / total) * 100, 1)
+                    progress_callback(pct)
+
+            elif status == "finished":
+                fn = d.get("filename")
+                if fn:
+                    downloaded_file = Path(fn)
+                    if progress_callback:
+                        progress_callback(100.0)
+
+        def _pp_hook(d: Dict[str, Any]) -> None:
+            nonlocal downloaded_file
+            if d.get("status") == "finished":
+                info_dict = d.get("info_dict") or {}
+                fp = info_dict.get("filepath") or d.get("filepath")
+                if fp:
+                    downloaded_file = Path(fp)
+
+        custom: Dict[str, Any] = {
+            "format": fmt_sel,
             "outtmpl": output_template,
             "progress_hooks": [_hook],
+            "postprocessor_hooks": [_pp_hook],
             "overwrites": True,
             "updatetime": False,
-        },
-    )
+        }
+        if extra_opts:
+            custom.update(extra_opts)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+        ydl_opts = _build_ydl_opts(settings, custom)
 
-    if not downloaded_file or not downloaded_file.exists():
-        # Search temp_dir for any downloaded media file if filename wasn't captured in hook
-        files = [p for p in temp_dir.iterdir() if p.is_file() and not p.name.endswith(".part")]
-        if files:
-            # Sort by newest / largest
-            files.sort(key=lambda p: p.stat().st_size, reverse=True)
-            downloaded_file = files[0]
-        else:
-            raise FileNotFoundError("Downloaded file could not be located in temp directory.")
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([target_url])
+        except DownloadAborted:
+            raise
+        except yt_dlp.utils.DownloadError as exc:
+            last_download_err = exc
+            msg = str(exc)
+            logger.warning(
+                "yt-dlp download attempt %d/%d failed for %s: %s",
+                idx + 1,
+                len(attempts),
+                target_url,
+                msg,
+            )
+            # Clean any leftover partial files before retrying
+            for leftover in temp_dir.iterdir():
+                if leftover.is_file():
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if idx + 1 < len(attempts) and is_retryable_ytdlp_error(msg):
+                continue
+            raise
 
-    return downloaded_file
+        if not downloaded_file or not downloaded_file.exists():
+            # Search temp_dir for any downloaded media file if filename wasn't captured in hook
+            files = [
+                p
+                for p in temp_dir.iterdir()
+                if p.is_file() and not p.name.endswith((".part", ".ytdl", ".tmp"))
+            ]
+            if files:
+                files.sort(key=lambda p: p.stat().st_size, reverse=True)
+                downloaded_file = files[0]
+            else:
+                if idx + 1 < len(attempts):
+                    logger.warning("Attempt %d/%d produced no file, retrying...", idx + 1, len(attempts))
+                    continue
+                raise FileNotFoundError("Downloaded file could not be located in temp directory.")
+
+        return downloaded_file
+
+    assert last_download_err is not None
+    raise last_download_err
 
 
 async def execute_download_job(
@@ -153,17 +223,30 @@ async def execute_download_job(
         else:
             selector = "bestaudio/best"
 
-        # Run yt-dlp in thread
-        raw_downloaded = await asyncio.to_thread(
-            run_download_sync,
-            url=url,
-            format_selector=selector,
-            output_template=output_tmpl,
-            temp_dir=job_dir,
-            settings=settings,
-            progress_callback=_on_progress,
-            cancel_check=cancel_event.is_set,
-        )
+        # Run yt-dlp in thread with timeout guard
+        try:
+            raw_downloaded = await asyncio.wait_for(
+                asyncio.to_thread(
+                    run_download_sync,
+                    url=url,
+                    format_selector=selector,
+                    output_template=output_tmpl,
+                    temp_dir=job_dir,
+                    settings=settings,
+                    progress_callback=_on_progress,
+                    cancel_check=cancel_event.is_set,
+                ),
+                timeout=settings.download_timeout,
+            )
+        except asyncio.TimeoutError:
+            cancel_event.set()
+            logger.warning("Download job %s timed out after %ds for %s", job_id, settings.download_timeout, url)
+            return DownloadResult(
+                success=False,
+                error_key="err_timeout",
+                error_detail=f"Download timed out after {settings.download_timeout}s",
+                temp_dir=job_dir,
+            )
 
         if cancel_event.is_set():
             return DownloadResult(
@@ -291,8 +374,10 @@ async def execute_download_job(
         return DownloadResult(success=False, error_key="err_internal", error_detail=msg, temp_dir=job_dir)
 
     except yt_dlp.utils.DownloadError as exc:
-        key = classify_yt_dlp_error(str(exc))
-        return DownloadResult(success=False, error_key=key, error_detail=str(exc), temp_dir=job_dir)
+        msg = str(exc)
+        key = classify_yt_dlp_error(msg)
+        logger.warning("Download job %s failed for %s (%s): %s", job_id, url, key, msg)
+        return DownloadResult(success=False, error_key=key, error_detail=msg, temp_dir=job_dir)
 
     except Exception as exc:
         logger.exception("Unexpected error in download job: %s", exc)

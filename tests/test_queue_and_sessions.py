@@ -122,3 +122,64 @@ def test_stale_directory_cleanup(test_settings: Settings) -> None:
     assert not stale_dir_1.exists()
     assert not stale_dir_2.exists()
     assert keep_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_queue_does_not_leak_after_completed_jobs(test_settings: Settings) -> None:
+    """Regression test: sequential completed jobs must NEVER permanently fill the queue."""
+    queue_mgr = QueueManager(test_settings)
+    # test_settings has max_concurrent_jobs=2, max_queue_size=2 (capacity = 4).
+    # Run 15 sequential jobs — previously the 3rd job permanently failed with queue_full!
+    for i in range(15):
+        uid = 10000 + i
+        ok, err = await queue_mgr.can_enqueue(uid)
+        assert ok is True, f"Failed on sequential job #{i + 1}: {err}"
+        assert err is None
+
+        job = ActiveJob(job_id=f"seq_{i}", user_id=uid, chat_id=uid)
+        assert await queue_mgr.register_job(job) is True
+        await queue_mgr.unregister_job(job.job_id)
+
+    assert queue_mgr.active_count == 0
+    assert queue_mgr.waiting_count == 0
+
+
+@pytest.mark.asyncio
+async def test_queue_enforces_capacity_and_recovers(test_settings: Settings) -> None:
+    """Verify queue rejects when genuinely full and recovers as soon as a job completes."""
+    queue_mgr = QueueManager(test_settings)
+    capacity = test_settings.max_concurrent_jobs + test_settings.max_queue_size  # 4
+
+    for i in range(capacity):
+        job = ActiveJob(job_id=f"cap_{i}", user_id=20000 + i, chat_id=20000 + i)
+        assert await queue_mgr.register_job(job) is True
+
+    ok_full, err_full = await queue_mgr.can_enqueue(29999)
+    assert ok_full is False
+    assert err_full == "queue_full"
+
+    # Complete one job -> slot opens immediately
+    await queue_mgr.unregister_job("cap_0")
+    ok_after, err_after = await queue_mgr.can_enqueue(29999)
+    assert ok_after is True
+    assert err_after is None
+
+
+@pytest.mark.asyncio
+async def test_stale_done_job_pruned_automatically(test_settings: Settings) -> None:
+    """A job whose background task already finished should be auto-pruned on next check."""
+    queue_mgr = QueueManager(test_settings)
+
+    async def _noop() -> None:
+        return None
+
+    done_task = asyncio.create_task(_noop())
+    await done_task
+
+    job = ActiveJob(job_id="stale_1", user_id=30001, chat_id=30001, task=done_task)
+    assert await queue_mgr.register_job(job) is True
+
+    ok, err = await queue_mgr.can_enqueue(30001)
+    assert ok is True
+    assert err is None
+    assert queue_mgr.active_count == 0

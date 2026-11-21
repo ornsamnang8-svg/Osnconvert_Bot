@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 import socket
+import time
 from typing import Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
+
+logger = logging.getLogger(__name__)
 
 # Regexp to extract URLs from text
 URL_REGEX = re.compile(
@@ -20,9 +24,13 @@ PLATFORM_DOMAINS: dict[str, set[str]] = {
     "YouTube": {
         "youtube.com",
         "youtu.be",
+        "www.youtu.be",
         "m.youtube.com",
         "music.youtube.com",
         "www.youtube.com",
+        "shorts.youtube.com",
+        "youtube-nocookie.com",
+        "www.youtube-nocookie.com",
     },
     "TikTok": {
         "tiktok.com",
@@ -30,29 +38,66 @@ PLATFORM_DOMAINS: dict[str, set[str]] = {
         "vm.tiktok.com",
         "vt.tiktok.com",
         "m.tiktok.com",
+        "t.tiktok.com",
     },
     "Facebook": {
         "facebook.com",
         "www.facebook.com",
         "m.facebook.com",
         "web.facebook.com",
+        "mbasic.facebook.com",
+        "touch.facebook.com",
+        "business.facebook.com",
         "fb.watch",
+        "www.fb.watch",
         "fb.com",
+        "www.fb.com",
+        "m.fb.com",
+        "fb.me",
+        "fb.gg",
     },
     "Instagram": {
         "instagram.com",
         "www.instagram.com",
+        "m.instagram.com",
         "instagr.am",
+        "ddinstagram.com",
+        "www.ddinstagram.com",
+        "kkinstagram.com",
+        "www.kkinstagram.com",
     },
     "X/Twitter": {
         "twitter.com",
         "www.twitter.com",
         "mobile.twitter.com",
+        "m.twitter.com",
         "x.com",
         "www.x.com",
         "mobile.x.com",
         "t.co",
+        "fxtwitter.com",
+        "www.fxtwitter.com",
+        "vxtwitter.com",
+        "www.vxtwitter.com",
+        "fixupx.com",
+        "www.fixupx.com",
+        "fixvx.com",
     },
+}
+
+# Embed-wrapper domains that should be normalized back to canonical domains for yt-dlp
+EMBED_HOST_REWRITES: dict[str, str] = {
+    "fxtwitter.com": "x.com",
+    "www.fxtwitter.com": "x.com",
+    "vxtwitter.com": "x.com",
+    "www.vxtwitter.com": "x.com",
+    "fixupx.com": "x.com",
+    "www.fixupx.com": "x.com",
+    "fixvx.com": "x.com",
+    "ddinstagram.com": "instagram.com",
+    "www.ddinstagram.com": "instagram.com",
+    "kkinstagram.com": "instagram.com",
+    "www.kkinstagram.com": "instagram.com",
 }
 
 # Dangerous IP networks (Private, loopback, link-local, cloud metadata, etc.)
@@ -76,13 +121,28 @@ BLOCKED_IP_NETWORKS = [
     # IPv6
     ipaddress.ip_network("::1/128"),  # Loopback
     ipaddress.ip_network("::/128"),  # Unspecified
-    ipaddress.ip_network("::ffff:0:0/96"),  # IPv4-mapped
     ipaddress.ip_network("100::/64"),  # Discard prefix
     ipaddress.ip_network("2001:db8::/32"),  # Documentation
     ipaddress.ip_network("fc00::/7"),  # Unique local
     ipaddress.ip_network("fe80::/10"),  # Link-local
     ipaddress.ip_network("ff00::/8"),  # Multicast
 ]
+
+
+def normalize_media_url(url: str) -> str:
+    """Normalize embed-fixer domains back to their canonical platform host for yt-dlp."""
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").lower()
+        target_host = EMBED_HOST_REWRITES.get(host)
+        if not target_host:
+            return url.strip()
+        netloc = target_host
+        if parsed.port:
+            netloc = f"{target_host}:{parsed.port}"
+        return urlunparse(parsed._replace(netloc=netloc))
+    except Exception:
+        return url.strip()
 
 
 def extract_urls(text: str) -> list[str]:
@@ -100,6 +160,11 @@ def extract_urls(text: str) -> list[str]:
 
 def is_ip_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Check if an IP address belongs to any blocked or non-public network."""
+    # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:8.8.8.8) so public IPv4s
+    # are not falsely rejected while private mapped IPv4s remain blocked.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return is_ip_blocked(ip.ipv4_mapped)
+
     if (
         ip.is_private
         or ip.is_loopback
@@ -119,6 +184,7 @@ def validate_hostname_ssrf(hostname: str) -> bool:
     """
     Resolve hostname and verify that NONE of the resolved IP addresses
     belong to private, loopback, link-local, or cloud metadata ranges.
+    Retries once on transient DNS errors and falls back to IPv4 if needed.
     """
     clean_host = hostname.strip().strip("[]")
     if not clean_host:
@@ -127,24 +193,43 @@ def validate_hostname_ssrf(hostname: str) -> bool:
     # Check if host is direct IP literal
     try:
         ip = ipaddress.ip_address(clean_host)
-        return not is_ip_blocked(ip)
+        allowed = not is_ip_blocked(ip)
+        if not allowed:
+            logger.warning("SSRF blocked direct IP literal: %s", clean_host)
+        return allowed
     except ValueError:
         pass
 
-    # Resolve via DNS
-    try:
-        addr_info = socket.getaddrinfo(clean_host, None, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM)
-        if not addr_info:
-            return False
-        for entry in addr_info:
-            sockaddr = entry[4]
-            ip_str = sockaddr[0]
-            ip = ipaddress.ip_address(ip_str)
-            if is_ip_blocked(ip):
-                return False
-        return True
-    except (socket.gaierror, socket.herror, OSError):
+    # Resolve via DNS (retry once on transient DNS hiccup, with IPv4 fallback)
+    addr_info = None
+    last_exc: Optional[Exception] = None
+    for family in (socket.AF_UNSPEC, socket.AF_INET):
+        for attempt in range(2):
+            try:
+                addr_info = socket.getaddrinfo(
+                    clean_host, None, family=family, type=socket.SOCK_STREAM
+                )
+                if addr_info:
+                    break
+            except (socket.gaierror, socket.herror, OSError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.2)
+        if addr_info:
+            break
+
+    if not addr_info:
+        logger.warning("SSRF DNS resolution failed for %s: %s", clean_host, last_exc)
         return False
+
+    for entry in addr_info:
+        sockaddr = entry[4]
+        ip_str = sockaddr[0]
+        ip = ipaddress.ip_address(ip_str)
+        if is_ip_blocked(ip):
+            logger.warning("SSRF blocked hostname %s resolving to %s", clean_host, ip_str)
+            return False
+    return True
 
 
 def identify_platform(hostname: str) -> Optional[str]:

@@ -6,6 +6,7 @@ from link2media.security import (
     extract_urls,
     identify_platform,
     is_ip_blocked,
+    normalize_media_url,
     sanitize_filename,
     validate_url,
 )
@@ -117,3 +118,22 @@ def test_sanitize_filename() -> None:
 
     # Empty string fallback
     assert sanitize_filename("") == "media"
+
+
+def test_expanded_domains_and_ipv4_mapped_ssrf() -> None:
+    assert identify_platform("fb.me") == "Facebook"
+    assert identify_platform("fb.gg") == "Facebook"
+    assert identify_platform("mbasic.facebook.com") == "Facebook"
+    assert identify_platform("fxtwitter.com") == "X/Twitter"
+    assert identify_platform("vxtwitter.com") == "X/Twitter"
+    assert identify_platform("ddinstagram.com") == "Instagram"
+    assert identify_platform("youtube-nocookie.com") == "YouTube"
+
+    assert normalize_media_url("https://fxtwitter.com/user/status/123") == "https://x.com/user/status/123"
+    assert normalize_media_url("https://ddinstagram.com/reel/abc") == "https://instagram.com/reel/abc"
+    assert normalize_media_url("https://www.youtube.com/watch?v=123") == "https://www.youtube.com/watch?v=123"
+
+    # IPv4-mapped IPv6: private mapped remains blocked, public mapped allowed
+    assert is_ip_blocked(ipaddress.ip_address("::ffff:127.0.0.1")) is True
+    assert is_ip_blocked(ipaddress.ip_address("::ffff:10.0.0.1")) is True
+    assert is_ip_blocked(ipaddress.ip_address("::ffff:8.8.8.8")) is False

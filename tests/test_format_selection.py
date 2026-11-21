@@ -1,18 +1,79 @@
 """Tests for quality selection, no-upscaling guarantee, and size limit checks."""
 
+from pathlib import Path
+import pytest
+
 from link2media.config import Settings
-from link2media.extract import classify_yt_dlp_error
+from link2media.extract import _build_ydl_opts, _extract_sync, classify_yt_dlp_error
 from link2media.models import AudioOption, MediaInfo, VideoQualityOption
 
 
 def test_classify_yt_dlp_errors() -> None:
     assert classify_yt_dlp_error("Sign in to confirm you’re not a bot") == "err_login_required"
     assert classify_yt_dlp_error("Private video. Sign in if you've been granted access.") == "err_login_required"
+    assert classify_yt_dlp_error("HTTP Error 403: Forbidden") == "err_blocked"
     assert classify_yt_dlp_error("Video unavailable. This video has been removed") == "err_unavailable"
     assert classify_yt_dlp_error("This video contains DRM protection") == "err_drm"
     assert classify_yt_dlp_error("The live event will begin in a few moments") == "err_live"
     assert classify_yt_dlp_error("HTTP Error 429: Too Many Requests") == "err_rate_limited"
     assert classify_yt_dlp_error("The uploader has not made this video available in your country") == "err_geo_restricted"
+
+
+def test_was_live_vod_allowed_and_active_live_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Finished livestream VODs (was_live=True) must be allowed; active streams rejected."""
+    settings = Settings(
+        bot_token="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ123456789",
+        data_dir=tmp_path,
+        temp_dir=tmp_path / "tmp",
+        db_path=tmp_path / "db.sqlite3",
+        cache_dir=tmp_path / "cache",
+    )
+    assert _build_ydl_opts(settings).get("source_address") == "0.0.0.0"
+
+    fake_payload: dict = {}
+
+    class DummyYDL:
+        def __init__(self, opts: dict) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> "DummyYDL":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict:
+            return fake_payload
+
+    import yt_dlp
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", DummyYDL)
+
+    # Case 1: Finished VOD (was_live=True, is_live=False, live_status="was_live") -> ALLOWED
+    fake_payload.clear()
+    fake_payload.update({
+        "title": "Archived Stream",
+        "duration": 120,
+        "is_live": False,
+        "was_live": True,
+        "live_status": "was_live",
+        "formats": [{"height": 720, "vcodec": "avc1", "acodec": "mp4a", "abr": 128}],
+    })
+    info, err_key, _ = _extract_sync("https://youtu.be/abc12345678", "YouTube", settings)
+    assert err_key is None
+    assert info is not None
+    assert info.title == "Archived Stream"
+
+    # Case 2: Active live stream (is_live=True) -> REJECTED
+    fake_payload.clear()
+    fake_payload.update({
+        "title": "Live Now",
+        "is_live": True,
+        "live_status": "is_live",
+        "formats": [{"height": 720, "vcodec": "avc1", "acodec": "mp4a"}],
+    })
+    info_live, err_live, _ = _extract_sync("https://youtu.be/live1234567", "YouTube", settings)
+    assert info_live is None
+    assert err_live == "err_live"
 
 
 def test_quality_options_and_no_upscaling() -> None:
