@@ -28,17 +28,25 @@ class ActiveJob:
     created_at: float = field(default_factory=time.time)
 
 
+MAX_STORED_SESSIONS = 500
+MAX_STORED_TEXT_SESSIONS = 500
+
+
 class QueueManager:
-    """Coordinates concurrent download jobs, per-user limits, and sessions."""
+    """Coordinates concurrent download jobs, AI/check limits, per-user limits, and sessions."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
+        self.check_semaphore = asyncio.Semaphore(settings.max_concurrent_checks)
+        self.ai_semaphore = asyncio.Semaphore(settings.max_concurrent_ai_jobs)
         self.active_jobs: Dict[str, ActiveJob] = {}  # job_id -> ActiveJob
         self.user_to_job: Dict[int, str] = {}  # user_id -> job_id
+        self.active_ai_users: Set[int] = set()  # users with in-flight AI request
         self.sessions: Dict[str, UserSession] = {}  # session_id -> UserSession
         self.text_sessions: Dict[str, TextSession] = {}  # session_id -> TextSession
         self._lock = asyncio.Lock()
+        self._ai_lock = asyncio.Lock()
 
     @property
     def active_count(self) -> int:
@@ -99,6 +107,10 @@ class QueueManager:
 
     def store_session(self, session: UserSession) -> None:
         self.expire_stale_sessions()
+        # Prevent unbounded memory growth under spam/DoS
+        while len(self.sessions) >= MAX_STORED_SESSIONS:
+            oldest_sid = next(iter(self.sessions))
+            self.sessions.pop(oldest_sid, None)
         self.sessions[session.session_id] = session
 
     def get_session(self, session_id: str) -> Optional[UserSession]:
@@ -119,6 +131,10 @@ class QueueManager:
 
     def store_text_session(self, session: TextSession) -> None:
         self.expire_stale_text_sessions()
+        # Prevent unbounded memory growth under spam/DoS
+        while len(self.text_sessions) >= MAX_STORED_TEXT_SESSIONS:
+            oldest_sid = next(iter(self.text_sessions))
+            self.text_sessions.pop(oldest_sid, None)
         self.text_sessions[session.session_id] = session
 
     def get_text_session(self, session_id: str) -> Optional[TextSession]:
@@ -134,6 +150,20 @@ class QueueManager:
         expired = [sid for sid, s in self.text_sessions.items() if now - s.created_at > ttl]
         for sid in expired:
             self.text_sessions.pop(sid, None)
+
+    # ---------------- Per-User AI Concurrency Guard ----------------
+
+    async def try_acquire_ai(self, user_id: int) -> bool:
+        """Prevent a single user from launching parallel AI requests at once."""
+        async with self._ai_lock:
+            if user_id in self.active_ai_users:
+                return False
+            self.active_ai_users.add(user_id)
+            return True
+
+    async def release_ai(self, user_id: int) -> None:
+        async with self._ai_lock:
+            self.active_ai_users.discard(user_id)
 
     # ---------------- Job Handling ----------------
 

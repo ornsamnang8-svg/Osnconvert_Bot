@@ -6,7 +6,6 @@ import asyncio
 import html
 import logging
 import time
-import uuid
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -20,7 +19,13 @@ from ..extract import extract_media_info
 from ..i18n import t
 from ..models import TextSession, UserSession
 from ..queue_manager import QueueManager
-from ..security import extract_urls, identify_platform, validate_url
+from ..security import (
+    extract_urls,
+    generate_secure_id,
+    identify_platform,
+    validate_url,
+    validate_url_redirects,
+)
 from .commands import is_allowed_user
 from .keyboards import make_action_keyboard, make_text_action_keyboard
 from .ui_helpers import format_media_card
@@ -135,12 +140,12 @@ async def handle_incoming_text(
                 text = re.sub(rf"@{bot_username}\b", "", text, flags=re.IGNORECASE).strip()
 
         if len(text) >= 2:
-            session_id = uuid.uuid4().hex[:8]
+            session_id = generate_secure_id()
             session = TextSession(
                 session_id=session_id,
                 user_id=user_id,
                 chat_id=message.chat.id,
-                text=text,
+                text=text[:4000],
                 created_at=time.time(),
             )
             queue_mgr.store_text_session(session)
@@ -169,13 +174,22 @@ async def handle_incoming_text(
     target_url = urls[0]
     logger.info("Incoming link from user %s (chat %s): %s", user_id, message.chat.id, target_url)
 
-    # Validate URL, platform, and SSRF DNS check off the event loop
+    # 1. Validate URL syntax, approved platform, and SSRF DNS check off the event loop
     is_valid, platform, err_key = await asyncio.to_thread(validate_url, target_url)
     if not is_valid:
         logger.warning("Rejected URL %s for user %s: %s", target_url, user_id, err_key)
         error_msg = t(lang, err_key or "invalid_url")
         await _safe_reply(message, error_msg, parse_mode="HTML")
         return
+
+    # 2. Inspect shortener/share HTTP redirect chains hop-by-hop to defeat redirect SSRF
+    redir_ok, redir_platform, redir_err, safe_url = await validate_url_redirects(target_url)
+    if not redir_ok:
+        logger.warning("[SECURITY] Rejected redirect URL for user %s: %s", user_id, redir_err)
+        await _safe_reply(message, t(lang, redir_err or "blocked_destination"), parse_mode="HTML")
+        return
+    target_url = safe_url
+    platform = redir_platform or platform
 
     assert platform is not None
 
@@ -198,12 +212,13 @@ async def handle_incoming_text(
         logger.error("Could not send initial status message to chat %s after retries", message.chat.id)
         return
 
-    # Extract metadata
-    media_info, extract_err_key, extract_detail = await extract_media_info(
-        url=target_url,
-        platform=platform,
-        settings=settings,
-    )
+    # Extract metadata under global check_semaphore concurrency guard
+    async with queue_mgr.check_semaphore:
+        media_info, extract_err_key, extract_detail = await extract_media_info(
+            url=target_url,
+            platform=platform,
+            settings=settings,
+        )
 
     if not media_info or extract_err_key:
         logger.warning(
@@ -227,8 +242,8 @@ async def handle_incoming_text(
         )
         return
 
-    # Create session
-    session_id = uuid.uuid4().hex[:8]
+    # Create session with cryptographically secure ID
+    session_id = generate_secure_id()
     session = UserSession(
         session_id=session_id,
         user_id=user_id,

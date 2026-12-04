@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.types import ErrorEvent
 
-from .config import ConfigError, load_settings
+from .config import ConfigError, Settings, load_settings
 from .db import init_db
 from .handlers import main_router
+from .middleware import SecurityMiddleware, SlidingWindowRateLimiter
 from .queue_manager import QueueManager
+from .security import SecretRedactingFilter
 
 logger = logging.getLogger("link2media")
 
 
-def setup_logging(log_level: str) -> None:
-    """Configure secure and readable logging format."""
+def setup_logging(log_level: str, settings: Settings | None = None) -> None:
+    """Configure secure logging with automatic secret redaction across all handlers."""
     if sys.stdout and hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -38,6 +42,24 @@ def setup_logging(log_level: str) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stdout,
     )
+
+    secrets_to_mask: list[str] = []
+    if settings is not None:
+        for val in (
+            settings.bot_token,
+            settings.gemini_api_key,
+            settings.ytdlp_proxy,
+            os.getenv("YTDLP_COOKIES_B64", "").strip(),
+        ):
+            if val:
+                secrets_to_mask.append(val)
+
+    redact_filter = SecretRedactingFilter(secrets_to_mask)
+    root_logger = logging.getLogger()
+    root_logger.addFilter(redact_filter)
+    for handler in root_logger.handlers:
+        handler.addFilter(redact_filter)
+
     # Suppress verbose HTTP logs from aiogram/aiohttp
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
@@ -50,8 +72,12 @@ async def main() -> None:
         print(f"\n[ERROR] {exc}\n", file=sys.stderr)
         sys.exit(1)
 
-    setup_logging(settings.log_level)
+    setup_logging(settings.log_level, settings)
     logger.info("Starting Link2Media bot...")
+    if settings.allowed_user_ids:
+        logger.info("Security allowlist active (%d allowed user IDs)", len(settings.allowed_user_ids))
+    if settings.blocked_user_ids:
+        logger.info("Security blocklist active (%d blocked user IDs)", len(settings.blocked_user_ids))
 
     # Initialize SQLite database
     await init_db(settings.db_path)
@@ -61,6 +87,13 @@ async def main() -> None:
     queue_mgr = QueueManager(settings)
     queue_mgr.cleanup_stale_directories()
 
+    # Initialize rate limiter and centralized outer security middleware
+    rate_limiter = SlidingWindowRateLimiter(
+        max_requests=settings.rate_limit_max_requests,
+        window_seconds=settings.rate_limit_window_seconds,
+        ai_max_requests=settings.ai_rate_limit_max_requests,
+    )
+
     # Create Bot and Dispatcher
     bot = Bot(
         token=settings.bot_token,
@@ -68,9 +101,18 @@ async def main() -> None:
     )
     dp = Dispatcher()
 
+    # Enforce allowlist, blocklist, and anti-abuse rate limiting on EVERY incoming update
+    dp.update.outer_middleware(SecurityMiddleware(settings, rate_limiter))
+
+    @dp.error()
+    async def handle_global_error(event: ErrorEvent) -> bool:
+        logger.error("Unhandled update error: %s", event.exception)
+        return True
+
     # Pass dependencies via dispatcher workflow data
     dp["settings"] = settings
     dp["queue_mgr"] = queue_mgr
+    dp["rate_limiter"] = rate_limiter
 
     # Include main handlers router
     dp.include_router(main_router)
@@ -89,7 +131,7 @@ async def main() -> None:
     try:
         # Delete pending webhook if any to prevent conflicts with polling
         await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
     except asyncio.CancelledError:
         logger.info("Bot polling cancelled.")
     finally:

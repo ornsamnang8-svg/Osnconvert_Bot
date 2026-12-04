@@ -2,15 +2,61 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import ipaddress
 import logging
 import re
+import secrets
 import socket
 import time
-from typing import Optional, Tuple
-from urllib.parse import urlparse, urlunparse
+from pathlib import Path
+from typing import Iterable, Optional, Tuple
+from urllib.parse import urljoin, urlparse, urlunparse
+
+import aiohttp
 
 logger = logging.getLogger(__name__)
+
+MAX_URL_LENGTH = 2048
+
+# Generic shorteners that can point to ANY external/internal URL and MUST resolve
+# to an approved non-shortener video platform before yt-dlp is allowed to touch them.
+GENERIC_SHORTENER_DOMAINS: set[str] = {
+    "t.co",
+    "fb.me",
+    "fb.gg",
+}
+
+# Hosts where we actively inspect HTTP 3xx redirect chains hop-by-hop for SSRF defense.
+REDIRECT_INSPECT_DOMAINS: set[str] = {
+    "t.co",
+    "fb.me",
+    "fb.gg",
+    "fb.watch",
+    "www.fb.watch",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "instagr.am",
+    "youtu.be",
+    "www.youtu.be",
+}
+
+BLOCKED_INTERNAL_SUFFIXES: tuple[str, ...] = (
+    ".internal",
+    ".local",
+    ".localhost",
+    ".lan",
+    ".home",
+    ".arpa",
+)
+
+# Secret-redaction regex patterns for logs & exception messages
+_TELEGRAM_TOKEN_RE = re.compile(r"\b\d{5,16}:[A-Za-z0-9_-]{30,}\b")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b")
+_QUERY_KEY_RE = re.compile(r"([?&](?:key|api_key|token|access_token|secret)=)[^&\s'\"]+", re.IGNORECASE)
+_URL_CREDS_RE = re.compile(r"(https?|socks5h?)://([^:@/\s]+):([^@/\s]+)@", re.IGNORECASE)
+_SAFE_HTML_TAG_RE = re.compile(r"&lt;(/?)(b|i|code)&gt;", re.IGNORECASE)
 
 # Regexp to extract URLs from text
 URL_REGEX = re.compile(
@@ -245,19 +291,49 @@ def identify_platform(hostname: str) -> Optional[str]:
 def validate_url(url: str) -> Tuple[bool, Optional[str], Optional[str]]:
     """
     Validate URL structure, approved platform, and SSRF security.
+    Defends against oversized URLs, parser differentials (backslashes/control chars),
+    embedded credentials, non-standard ports, internal domains, and private IPs.
     Returns: (is_valid, platform_name_or_none, error_key_or_none)
     """
+    raw = (url or "").strip()
+    if not raw or len(raw) > MAX_URL_LENGTH:
+        return False, None, "invalid_url"
+
+    # Reject ASCII control chars, embedded whitespace, or backslashes (parser differential attack)
+    if "\\" in raw or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+        logger.warning("[SECURITY] Rejected malformed URL with control chars/backslash")
+        return False, None, "invalid_url"
+
     try:
-        parsed = urlparse(url.strip())
+        parsed = urlparse(raw)
     except Exception:
         return False, None, "invalid_url"
 
     if parsed.scheme.lower() not in ("http", "https"):
         return False, None, "invalid_url"
 
-    hostname = parsed.hostname
+    # Disallow userinfo credentials (e.g. https://user:pass@youtube.com)
+    if parsed.username is not None or parsed.password is not None:
+        logger.warning("[SECURITY] Rejected URL containing embedded credentials")
+        return False, None, "invalid_url"
+
+    # Disallow non-standard ports (prevents probing internal services like :6379, :5432, :8080)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, None, "invalid_url"
+    if port not in (None, 80, 443):
+        logger.warning("[SECURITY] Rejected URL with non-standard port: %s", port)
+        return False, None, "blocked_destination"
+
+    hostname = (parsed.hostname or "").lower().rstrip(".")
     if not hostname:
         return False, None, "invalid_url"
+
+    # Explicitly reject internal network hostnames
+    if hostname == "localhost" or hostname.endswith(BLOCKED_INTERNAL_SUFFIXES):
+        logger.warning("[SECURITY] Rejected internal hostname: %s", hostname)
+        return False, None, "blocked_destination"
 
     platform = identify_platform(hostname)
     if not platform:
@@ -281,6 +357,182 @@ def validate_url(url: str) -> Tuple[bool, Optional[str], Optional[str]]:
     return True, platform, None
 
 
+async def validate_url_redirects(
+    url: str,
+    *,
+    max_hops: int = 6,
+    timeout_seconds: float = 8.0,
+) -> Tuple[bool, Optional[str], Optional[str], str]:
+    """
+    Follow HTTP 3xx redirects hop-by-hop with allow_redirects=False to defeat
+    redirect-based SSRF (e.g. a t.co link redirecting to 169.254.169.254 or *.railway.internal).
+
+    Returns: (is_safe, platform, error_key, final_url)
+    """
+    current_url = url.strip()
+    parsed0 = urlparse(current_url)
+    start_host = (parsed0.hostname or "").lower().rstrip(".")
+    start_platform = identify_platform(start_host)
+
+    # Only probe shorteners & redirector hosts (avoids extra latency on direct URLs)
+    needs_probe = start_host in REDIRECT_INSPECT_DOMAINS or "/share/" in parsed0.path.lower()
+    if not needs_probe:
+        return True, start_platform, None, current_url
+
+    is_generic_shortener = start_host in GENERIC_SHORTENER_DOMAINS
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
+    connector = aiohttp.TCPConnector(family=socket.AF_INET)
+    current_platform = start_platform
+    resolved_any_hop = False
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            for _ in range(max_hops):
+                try:
+                    async with session.get(
+                        current_url,
+                        headers=headers,
+                        allow_redirects=False,
+                    ) as resp:
+                        if resp.status in (301, 302, 303, 307, 308):
+                            location = resp.headers.get("Location")
+                            if not location:
+                                break
+                            next_url = urljoin(current_url, location.strip())
+                            ok, next_platform, err_key = await asyncio.to_thread(validate_url, next_url)
+                            if not ok:
+                                logger.warning(
+                                    "[SECURITY] Blocked unsafe redirect from %s -> %s (%s)",
+                                    start_host,
+                                    urlparse(next_url).hostname or "invalid",
+                                    err_key,
+                                )
+                                return False, None, "blocked_destination", url
+                            current_url = next_url
+                            current_platform = next_platform
+                            resolved_any_hop = True
+                            continue
+                        break
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    logger.warning("Redirect check network error for %s: %s", start_host, exc)
+                    if is_generic_shortener:
+                        return False, None, "blocked_destination", url
+                    return True, start_platform, None, url
+    except Exception as exc:
+        logger.warning("Redirect inspection failed for %s: %s", start_host, exc)
+        if is_generic_shortener:
+            return False, None, "blocked_destination", url
+        return True, start_platform, None, url
+
+    final_host = (urlparse(current_url).hostname or "").lower().rstrip(".")
+    # Generic shorteners (e.g. t.co, fb.me) MUST resolve to an approved non-shortener video host
+    if is_generic_shortener and (not resolved_any_hop or final_host in GENERIC_SHORTENER_DOMAINS):
+        logger.warning("[SECURITY] Generic shortener %s did not resolve to an approved video host", start_host)
+        return False, None, "blocked_destination", url
+
+    # Return original URL for Facebook/TikTok share URLs (yt-dlp handles them best),
+    # and resolved safe URL for generic shorteners like t.co to avoid TOCTOU redirect swaps.
+    safe_target = current_url if is_generic_shortener else url
+    return True, current_platform or start_platform, None, safe_target
+
+
+def generate_secure_id(nbytes: int = 9) -> str:
+    """Generate a cryptographically secure URL-safe ID (72-bit entropy, 12 chars)."""
+    return secrets.token_urlsafe(nbytes)
+
+
+def ensure_path_within_dir(target: Path, base_dir: Path) -> Path:
+    """Resolve target and guarantee it resides strictly inside base_dir (anti path-traversal)."""
+    resolved_base = base_dir.resolve()
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(resolved_base):
+        raise ValueError(f"Path escapes allowed directory: {resolved_target}")
+    return resolved_target
+
+
+def sanitize_telegram_html(text: str) -> str:
+    """
+    Escape untrusted text for Telegram HTML parse_mode while allowing ONLY
+    balanced, attribute-free <b>, <i>, and <code> tags.
+    Prevents HTML injection, phishing <a href=...> injection, and entity parse crashes.
+    """
+    escaped = html.escape(text, quote=False)
+
+    # Restore only safe attribute-free tags while maintaining a balanced stack
+    stack: list[str] = []
+    out_parts: list[str] = []
+    pos = 0
+
+    for match in _SAFE_HTML_TAG_RE.finditer(escaped):
+        out_parts.append(escaped[pos:match.start()])
+        is_close = bool(match.group(1))
+        tag = match.group(2).lower()
+        if not is_close:
+            stack.append(tag)
+            out_parts.append(f"<{tag}>")
+        else:
+            if stack and stack[-1] == tag:
+                stack.pop()
+                out_parts.append(f"</{tag}>")
+            else:
+                # Unmatched closing tag stays escaped
+                out_parts.append(match.group(0))
+        pos = match.end()
+
+    out_parts.append(escaped[pos:])
+    # Auto-close any unclosed tags in reverse order so Telegram never rejects the message
+    while stack:
+        out_parts.append(f"</{stack.pop()}>")
+
+    return "".join(out_parts)
+
+
+def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
+    """Scrub tokens, API keys, and embedded credentials from log lines or error strings."""
+    if not text:
+        return text
+    redacted = text
+    for secret in extra_secrets:
+        if secret and len(secret) >= 6:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = _TELEGRAM_TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", redacted)
+    redacted = _GOOGLE_API_KEY_RE.sub("[REDACTED_API_KEY]", redacted)
+    redacted = _QUERY_KEY_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _URL_CREDS_RE.sub(r"\1://[REDACTED]@", redacted)
+    return redacted
+
+
+class SecretRedactingFilter(logging.Filter):
+    """Logging filter that redacts secrets from all log messages, args, and tracebacks."""
+
+    def __init__(self, secrets_to_mask: Iterable[str] = ()) -> None:
+        super().__init__()
+        self._secrets: tuple[str, ...] = tuple(s for s in secrets_to_mask if s and len(s) >= 6)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            # Format message safely first so args containing secrets are also scrubbed
+            if record.args:
+                rendered = record.getMessage()
+                record.msg = redact_secrets(rendered, self._secrets)
+                record.args = ()
+            elif isinstance(record.msg, str):
+                record.msg = redact_secrets(record.msg, self._secrets)
+
+            if record.exc_text:
+                record.exc_text = redact_secrets(record.exc_text, self._secrets)
+        except Exception:
+            pass
+        return True
+
+
 def sanitize_filename(name: str, max_length: int = 80) -> str:
     """Sanitize title or filename for safe local disk storage."""
     # Strip null bytes and control chars
@@ -289,7 +541,7 @@ def sanitize_filename(name: str, max_length: int = 80) -> str:
     clean = re.sub(r'[<>:"/\\|?*]', "_", clean)
     # Collapse consecutive spaces/underscores
     clean = re.sub(r"[\s_]+", "_", clean).strip("._ ")
-    if not clean:
+    if not clean or clean in (".", ".."):
         clean = "media"
     if len(clean) > max_length:
         clean = clean[:max_length].rstrip("._ ")

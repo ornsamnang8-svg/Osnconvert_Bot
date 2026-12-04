@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import uuid
 from typing import Optional
 
 from aiogram import Bot, Router
@@ -21,9 +20,11 @@ from ..config import Settings
 from ..db import get_user_language, set_user_language
 from ..download import execute_download_job
 from ..extract import extract_video_transcript
-from ..i18n import t
+from ..i18n import SUPPORTED_LANGS, t
+from ..middleware import SlidingWindowRateLimiter
 from ..models import DownloadResult, JobProgress, UserSession
 from ..queue_manager import ActiveJob, QueueManager
+from ..security import generate_secure_id
 from .keyboards import (
     make_action_keyboard,
     make_audio_bitrates_keyboard,
@@ -194,14 +195,30 @@ async def handle_callback_query(
     bot: Bot,
     settings: Settings,
     queue_mgr: QueueManager,
+    rate_limiter: Optional[SlidingWindowRateLimiter] = None,
 ) -> None:
     data = query.data or ""
+    if not query.from_user:
+        return
     user_id = query.from_user.id
+
+    # Defense-in-depth authorization check on callbacks (even if called outside middleware)
+    if user_id in settings.blocked_user_ids:
+        return
+    if settings.allowed_user_ids and user_id not in settings.allowed_user_ids:
+        logger.warning("[SECURITY] Unauthorized callback attempt by user %s", user_id)
+        await query.answer(t("km", "not_allowed"), show_alert=True)
+        return
+
     lang = await get_user_language(settings.db_path, user_id)
+    chat_id = query.message.chat.id if query.message else None
 
     # 1. Language change
     if data.startswith("lang:"):
         new_lang = data.split(":", 1)[1]
+        if new_lang not in SUPPORTED_LANGS:
+            await query.answer(t(lang, "expired_button"), show_alert=True)
+            return
         await set_user_language(settings.db_path, user_id, new_lang)
         await query.answer()
         if query.message:
@@ -210,7 +227,7 @@ async def handle_callback_query(
 
     # Check for session-based callbacks: act:*, vq:*, aq:*, ai:*, txt:*
     parts = data.split(":")
-    if len(parts) < 3:
+    if len(parts) != 3:
         await query.answer(t(lang, "expired_button"), show_alert=True)
         return
 
@@ -222,7 +239,7 @@ async def handle_callback_query(
         if not txt_session:
             await query.answer(t(lang, "expired_button"), show_alert=True)
             return
-        if txt_session.user_id != user_id:
+        if txt_session.user_id != user_id or (chat_id is not None and txt_session.chat_id != chat_id):
             await query.answer(t(lang, "not_your_button"), show_alert=True)
             return
 
@@ -233,23 +250,39 @@ async def handle_callback_query(
                 await query.message.edit_text(t(lang, "cancelled"))
             return
 
-        await query.answer()
-        if action_val == "tr":
-            if query.message:
-                await query.message.edit_text(t(lang, "status_translating"))
-            result = await translate_to_khmer(txt_session.text, settings.gemini_api_key, lang)
-            header = t(lang, "translate_result_title")
-        else:
-            if query.message:
-                await query.message.edit_text(t(lang, "status_summarizing"))
-            result = await summarize_in_khmer(txt_session.text, settings.gemini_api_key, lang)
-            header = t(lang, "summarize_result_title")
+        if action_val not in ("tr", "sm"):
+            await query.answer(t(lang, "expired_button"), show_alert=True)
+            return
 
-        output_text = f"{header}\n\n{result}"
-        if len(output_text) > 4000:
-            output_text = output_text[:3990] + "…"
-        if query.message:
-            await query.message.edit_text(output_text, parse_mode="HTML")
+        if rate_limiter and not rate_limiter.check_ai_request(user_id):
+            await query.answer(t(lang, "rate_limited"), show_alert=True)
+            return
+
+        if not await queue_mgr.try_acquire_ai(user_id):
+            await query.answer(t(lang, "ai_busy"), show_alert=True)
+            return
+
+        await query.answer()
+        try:
+            async with queue_mgr.ai_semaphore:
+                if action_val == "tr":
+                    if query.message:
+                        await query.message.edit_text(t(lang, "status_translating"))
+                    result = await translate_to_khmer(txt_session.text, settings.gemini_api_key, lang)
+                    header = t(lang, "translate_result_title")
+                else:
+                    if query.message:
+                        await query.message.edit_text(t(lang, "status_summarizing"))
+                    result = await summarize_in_khmer(txt_session.text, settings.gemini_api_key, lang)
+                    header = t(lang, "summarize_result_title")
+
+            output_text = f"{header}\n\n{result}"
+            if len(output_text) > 4000:
+                output_text = output_text[:3990] + "…"
+            if query.message:
+                await query.message.edit_text(output_text, parse_mode="HTML")
+        finally:
+            await queue_mgr.release_ai(user_id)
         return
 
     session = queue_mgr.get_session(session_id)
@@ -257,13 +290,25 @@ async def handle_callback_query(
         await query.answer(t(lang, "expired_button"), show_alert=True)
         return
 
-    # Button ownership check
-    if session.user_id != user_id:
+    # Strict user + chat ownership check (prevents cross-chat replay)
+    if session.user_id != user_id or (chat_id is not None and session.chat_id != chat_id):
         await query.answer(t(lang, "not_your_button"), show_alert=True)
         return
 
     # AI translation / summarization for media session
     if prefix == "ai":
+        if action_val not in ("tr", "sm"):
+            await query.answer(t(lang, "expired_button"), show_alert=True)
+            return
+
+        if rate_limiter and not rate_limiter.check_ai_request(user_id):
+            await query.answer(t(lang, "rate_limited"), show_alert=True)
+            return
+
+        if not await queue_mgr.try_acquire_ai(user_id):
+            await query.answer(t(lang, "ai_busy"), show_alert=True)
+            return
+
         await query.answer()
 
         back_kb = InlineKeyboardMarkup(
@@ -275,37 +320,41 @@ async def handle_callback_query(
             ]
         )
 
-        # Extract transcript / subtitles if not already extracted
-        if session.media_info.transcript is None:
-            if query.message:
-                await query.message.edit_text(t(lang, "status_extracting_transcript"))
-            session.media_info.transcript = await extract_video_transcript(
-                session.media_info.url,
-                api_key=settings.gemini_api_key,
-                settings=settings,
-            )
+        try:
+            async with queue_mgr.ai_semaphore:
+                # Extract transcript / subtitles if not already extracted
+                if session.media_info.transcript is None:
+                    if query.message:
+                        await query.message.edit_text(t(lang, "status_extracting_transcript"))
+                    session.media_info.transcript = await extract_video_transcript(
+                        session.media_info.url,
+                        api_key=settings.gemini_api_key,
+                        settings=settings,
+                    )
 
-        if action_val == "tr":
-            if query.message:
-                await query.message.edit_text(t(lang, "status_translating"))
-            result = await translate_media_segmented(
-                title=session.media_info.title,
-                description=session.media_info.description,
-                transcript=session.media_info.transcript,
-                api_key=settings.gemini_api_key,
-                lang=lang,
-            )
-            output_text = f"🌐 <b>ការបកប្រែជាភាសាខ្មែរ៖</b>\n\n{result}"
-        else:
-            if query.message:
-                await query.message.edit_text(t(lang, "status_summarizing"))
-            output_text = await summarize_media_speech(
-                title=session.media_info.title,
-                description=session.media_info.description,
-                transcript=session.media_info.transcript,
-                api_key=settings.gemini_api_key,
-                lang=lang,
-            )
+                if action_val == "tr":
+                    if query.message:
+                        await query.message.edit_text(t(lang, "status_translating"))
+                    result = await translate_media_segmented(
+                        title=session.media_info.title,
+                        description=session.media_info.description,
+                        transcript=session.media_info.transcript,
+                        api_key=settings.gemini_api_key,
+                        lang=lang,
+                    )
+                    output_text = f"🌐 <b>ការបកប្រែជាភាសាខ្មែរ៖</b>\n\n{result}"
+                else:
+                    if query.message:
+                        await query.message.edit_text(t(lang, "status_summarizing"))
+                    output_text = await summarize_media_speech(
+                        title=session.media_info.title,
+                        description=session.media_info.description,
+                        transcript=session.media_info.transcript,
+                        api_key=settings.gemini_api_key,
+                        lang=lang,
+                    )
+        finally:
+            await queue_mgr.release_ai(user_id)
 
         if len(output_text) <= 4000:
             if query.message:
@@ -396,6 +445,9 @@ async def handle_callback_query(
     target_option = None
 
     if prefix == "vq":
+        if not action_val.isdigit():
+            await query.answer(t(lang, "expired_button"), show_alert=True)
+            return
         target_height = int(action_val)
         target_option = next(
             (o for o in session.media_info.video_qualities if o.height == target_height),
@@ -406,6 +458,9 @@ async def handle_callback_query(
             return
 
     elif prefix == "aq":
+        if not action_val.isdigit():
+            await query.answer(t(lang, "expired_button"), show_alert=True)
+            return
         target_bitrate = int(action_val)
         target_option = next(
             (o for o in session.media_info.audio_options if o.bitrate_kbps == target_bitrate),
@@ -423,8 +478,8 @@ async def handle_callback_query(
 
     await query.answer()
 
-    # Create job
-    job_id = uuid.uuid4().hex[:8]
+    # Create job with cryptographically secure ID
+    job_id = generate_secure_id()
     job_dir = settings.temp_dir / f"job_{job_id}"
     job = ActiveJob(
         job_id=job_id,

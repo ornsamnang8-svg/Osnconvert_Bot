@@ -59,6 +59,8 @@ TEXTS: dict[str, dict[str, str]] = {
             "or send /cancel."
         ),
         "queue_full": "🚦 The bot is very busy right now. Please try again in a few minutes.",
+        "rate_limited": "🛡️ Too many requests. Please slow down and try again in a minute.",
+        "ai_busy": "⏳ An AI translation/summary is already running for you. Please wait for it to finish.",
         "cancelled": "🛑 Cancelled.",
         "nothing_to_cancel": "There is nothing to cancel.",
         "expired_button": "⌛ This button has expired. Please send the link again.",
@@ -191,6 +193,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "not_allowed": "🔒 សូមអភ័យទោស នេះជា bot ឯកជន។",
         "busy_user": "⏳ អ្នកមានសំណើមួយកំពុងដំណើរការ។ សូមរង់ចាំឱ្យវាចប់ ឬផ្ញើ /cancel ។",
         "queue_full": "🚦 Bot កំពុងរវល់ខ្លាំង។ សូមព្យាយាមម្តងទៀតក្នុងរយៈពេលប៉ុន្មាននាទីទៀត។",
+        "rate_limited": "🛡️ អ្នកផ្ញើសំណើញឹកញាប់ពេក។ សូមរង់ចាំបន្តិច រួចព្យាយាមម្តងទៀត។",
+        "ai_busy": "⏳ មុខងារ AI កំពុងដំណើរការសម្រាប់អ្នករួចហើយ។ សូមរង់ចាំឱ្យវាចប់សិន។",
         "cancelled": "🛑 បានបោះបង់។",
         "nothing_to_cancel": "មិនមានអ្វីត្រូវបោះបង់ទេ។",
         "expired_button": "⌛ ប៊ូតុងនេះផុតកំណត់ហើយ។ សូមផ្ញើតំណម្តងទៀត។",

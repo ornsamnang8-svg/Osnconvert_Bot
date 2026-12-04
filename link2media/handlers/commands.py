@@ -18,10 +18,15 @@ router = Router(name="commands")
 
 
 def is_allowed_user(message: Message, settings: Settings) -> bool:
-    """Verify optional user allowlist."""
+    """Verify user is not blocked and passes optional user allowlist."""
+    if not message.from_user:
+        return False
+    uid = message.from_user.id
+    if uid in settings.blocked_user_ids:
+        return False
     if not settings.allowed_user_ids:
         return True
-    return bool(message.from_user and message.from_user.id in settings.allowed_user_ids)
+    return uid in settings.allowed_user_ids
 
 
 @router.message(Command("start"))
@@ -68,6 +73,10 @@ async def cmd_language(message: Message, settings: Settings) -> None:
 
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, settings: Settings, queue_mgr: QueueManager) -> None:
+    if not is_allowed_user(message, settings):
+        await message.reply(t("km", "not_allowed"))
+        return
+
     user_id = message.from_user.id if message.from_user else 0
     lang = await get_user_language(settings.db_path, user_id)
 

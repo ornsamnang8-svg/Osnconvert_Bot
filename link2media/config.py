@@ -15,6 +15,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -100,17 +101,27 @@ def _resolve_cookies_file(data_dir: Path) -> str | None:
     return None
 
 
-def _parse_user_ids(raw: str) -> frozenset[int]:
+def _parse_user_ids(raw: str, env_name: str = "ALLOWED_USER_IDS") -> frozenset[int]:
     ids: set[int] = set()
     for part in re.split(r"[,\s;]+", raw.strip()):
         if not part:
             continue
         if not part.isdigit():
             raise ConfigError(
-                f"ALLOWED_USER_IDS must contain numeric Telegram user IDs (got {part!r})."
+                f"{env_name} must contain numeric Telegram user IDs (got {part!r})."
             )
         ids.add(int(part))
     return frozenset(ids)
+
+
+def _validate_proxy_url(raw: str) -> str | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https", "socks5", "socks5h") or not parsed.hostname:
+        raise ConfigError("YTDLP_PROXY must be a valid http, https, socks5, or socks5h URL.")
+    return cleaned
 
 
 def find_binary(name: str, override: str | None = None) -> str | None:
@@ -146,6 +157,7 @@ def find_binary(name: str, override: str | None = None) -> str | None:
 class Settings:
     bot_token: str = field(repr=False)
     allowed_user_ids: frozenset[int] = frozenset()
+    blocked_user_ids: frozenset[int] = frozenset()
 
     data_dir: Path = PROJECT_ROOT / "data"
     temp_dir: Path = PROJECT_ROOT / "data" / "tmp"
@@ -161,6 +173,10 @@ class Settings:
     max_concurrent_jobs: int = 2
     max_queue_size: int = 10
     max_concurrent_checks: int = 4
+    max_concurrent_ai_jobs: int = 3
+    rate_limit_max_requests: int = 12
+    rate_limit_window_seconds: int = 60
+    ai_rate_limit_max_requests: int = 6
 
     extract_timeout: int = 90
     download_timeout: int = 600
@@ -237,7 +253,8 @@ def load_settings(env_file: str | os.PathLike | None = None, *,
 
     return Settings(
         bot_token=token,
-        allowed_user_ids=_parse_user_ids(os.getenv("ALLOWED_USER_IDS", "")),
+        allowed_user_ids=_parse_user_ids(os.getenv("ALLOWED_USER_IDS", ""), "ALLOWED_USER_IDS"),
+        blocked_user_ids=_parse_user_ids(os.getenv("BLOCKED_USER_IDS", ""), "BLOCKED_USER_IDS"),
         data_dir=data_dir,
         temp_dir=data_dir / "tmp",
         db_path=data_dir / "link2media.sqlite3",
@@ -252,6 +269,10 @@ def load_settings(env_file: str | os.PathLike | None = None, *,
         max_queue_size=_get_int("MAX_QUEUE_SIZE", 10, minimum=0, maximum=1000),
         max_concurrent_checks=_get_int("MAX_CONCURRENT_CHECKS", max(2, max_concurrent * 2),
                                        minimum=1, maximum=32),
+        max_concurrent_ai_jobs=_get_int("MAX_CONCURRENT_AI_JOBS", 3, minimum=1, maximum=16),
+        rate_limit_max_requests=_get_int("RATE_LIMIT_MAX_REQUESTS", 12, minimum=1, maximum=300),
+        rate_limit_window_seconds=_get_int("RATE_LIMIT_WINDOW_SECONDS", 60, minimum=5, maximum=3600),
+        ai_rate_limit_max_requests=_get_int("AI_RATE_LIMIT_MAX_REQUESTS", 6, minimum=1, maximum=120),
         extract_timeout=_get_int("EXTRACT_TIMEOUT_SECONDS", 90, minimum=10),
         download_timeout=_get_int("DOWNLOAD_TIMEOUT_SECONDS", 600, minimum=30),
         convert_timeout=_get_int("CONVERT_TIMEOUT_SECONDS", 600, minimum=30),
@@ -265,6 +286,6 @@ def load_settings(env_file: str | os.PathLike | None = None, *,
         log_level=log_level,
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip() or None,
         ytdlp_force_ipv4=_get_bool("YTDLP_FORCE_IPV4", True),
-        ytdlp_proxy=os.getenv("YTDLP_PROXY", "").strip() or None,
+        ytdlp_proxy=_validate_proxy_url(os.getenv("YTDLP_PROXY", "")),
         ytdlp_cookies_file=_resolve_cookies_file(data_dir),
     )

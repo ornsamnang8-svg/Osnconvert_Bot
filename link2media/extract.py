@@ -12,13 +12,49 @@ from typing import Any, Dict, List, Optional, Tuple
 import yt_dlp
 
 
+from urllib.parse import urlparse
+
 from .config import Settings
 from .models import AudioOption, MediaInfo, VideoQualityOption
-from .security import normalize_media_url
+from .security import normalize_media_url, validate_url
 
 logger = logging.getLogger(__name__)
 
 STANDARD_HEIGHT_TIERS = [1080, 720, 480, 360, 240, 144]
+
+# Strict yt-dlp extractor allowlist: ONLY approved video platforms (NEVER 'generic' HTML scraper!)
+ALLOWED_YTDLP_EXTRACTORS: List[str] = [
+    r"(?i)^youtube.*",
+    r"(?i)^tiktok.*",
+    r"(?i)^vm\.tiktok$",
+    r"(?i)^facebook.*",
+    r"(?i)^instagram.*",
+    r"(?i)^twitter.*",
+]
+
+# Meta short/share links whose initial HTTP redirect is resolved via yt-dlp's generic bridge
+# before handing off to the real facebook/instagram extractor (verified post-extraction).
+_META_REDIRECT_HOSTS = {"fb.watch", "www.fb.watch", "instagr.am"}
+_APPROVED_EXTRACTOR_PREFIXES = ("youtube", "tiktok", "vm.tiktok", "facebook", "instagram", "twitter")
+
+
+def _needs_meta_redirect_bridge(url: str) -> bool:
+    """Return True only for Facebook /share/, fb.watch, or instagr.am redirect URLs."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if host in _META_REDIRECT_HOSTS:
+            return True
+        if (host == "facebook.com" or host.endswith(".facebook.com")) and "/share/" in parsed.path.lower():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_approved_extractor(extractor_name: str) -> bool:
+    name = (extractor_name or "").lower().strip()
+    return any(name.startswith(prefix) for prefix in _APPROVED_EXTRACTOR_PREFIXES)
 
 # Fallback YouTube extractor_args profiles when default client gets 403/bot-blocked on cloud IPs
 YOUTUBE_FALLBACK_EXTRACTOR_ARGS: List[Dict[str, Any]] = [
@@ -118,12 +154,16 @@ def _estimate_video_size(
 
 
 def _build_ydl_opts(settings: Optional[Settings], custom_opts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Create default safe yt-dlp options dictionary."""
+    """Create default safe yt-dlp options dictionary with strict extractor/protocol controls."""
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "noplaylist": True,
         "extract_flat": False,
+        "enable_file_urls": False,
+        "allow_playlist_files": False,
+        "allowed_extractors": list(ALLOWED_YTDLP_EXTRACTORS),
         "socket_timeout": 20,
         "retries": 3,
         "fragment_retries": 3,
@@ -161,9 +201,13 @@ def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional
 
     info: Optional[Dict[str, Any]] = None
     last_error_msg = ""
+    use_meta_bridge = _needs_meta_redirect_bridge(target_url)
 
     for idx, extra in enumerate(attempt_extras):
-        ydl_opts = _build_ydl_opts(settings, extra)
+        merged_extra = dict(extra) if extra else {}
+        if use_meta_bridge:
+            merged_extra["allowed_extractors"] = list(ALLOWED_YTDLP_EXTRACTORS) + [r"(?i)^generic$"]
+        ydl_opts = _build_ydl_opts(settings, merged_extra or None)
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(target_url, download=False)
@@ -197,6 +241,24 @@ def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional
     # In case a single-entry playlist wraps the video
     if info.get("entries") and len(info["entries"]) == 1:
         info = info["entries"][0]
+
+    # Security verification: ensure resolved extractor is strictly one of the 5 approved platforms
+    # (never 'generic'!) and resolved webpage_url passes full SSRF & platform validation.
+    resolved_extractor = str(info.get("extractor") or info.get("extractor_key") or "")
+    if resolved_extractor and not _is_approved_extractor(resolved_extractor):
+        logger.warning("[SECURITY] Blocked unapproved resolved extractor '%s' for %s", resolved_extractor, target_url)
+        return None, "blocked_destination", f"Disallowed extractor: {resolved_extractor}"
+
+    resolved_webpage_url = str(info.get("webpage_url") or target_url)
+    if resolved_webpage_url != target_url:
+        wp_ok, _, wp_err = validate_url(resolved_webpage_url)
+        if not wp_ok:
+            logger.warning(
+                "[SECURITY] Blocked unsafe resolved webpage_url '%s' (%s)",
+                resolved_webpage_url,
+                wp_err,
+            )
+            return None, "blocked_destination", f"Unsafe resolved URL: {wp_err}"
 
     # Reject actively live or upcoming streams, but allow finished archived VODs (was_live=True)
     is_live = bool(
@@ -337,8 +399,12 @@ def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional
                 )
             )
 
+    # Use canonical validated webpage_url when resolved via Meta redirect bridge
+    # so subsequent download & transcript jobs use the native extractor without generic!
+    canonical_url = resolved_webpage_url if use_meta_bridge else target_url
+
     media_info = MediaInfo(
-        url=url,
+        url=canonical_url,
         platform=platform,
         title=title,
         uploader=uploader,
@@ -350,7 +416,7 @@ def _extract_sync(url: str, platform: str, settings: Settings) -> Tuple[Optional
         source_audio_bitrate_kbps=best_audio_bitrate,
         video_qualities=video_options,
         audio_options=audio_options,
-        webpage_url=info.get("webpage_url") or url,
+        webpage_url=resolved_webpage_url,
         description=info.get("description"),
     )
     return media_info, None, None
@@ -457,6 +523,7 @@ def extract_audio_for_transcription_sync(url: str, settings: Optional[Settings] 
         for idx, extra in enumerate(attempt_extras):
             custom: Dict[str, Any] = {
                 "format": "ba/b",
+                "max_filesize": 50_000_000,
                 "outtmpl": os.path.join(tmpdir, "audio.%(ext)s"),
                 "postprocessors": [{
                     "key": "FFmpegExtractAudio",
@@ -503,9 +570,15 @@ def extract_audio_for_transcription_sync(url: str, settings: Optional[Settings] 
             try:
                 import subprocess
                 subprocess.run(
-                    [ffmpeg_bin, "-y", "-i", target, "-t", "5400", "-ar", "16000", "-ac", "1", "-b:a", "16k", compressed_target],
+                    [
+                        ffmpeg_bin, "-nostdin", "-hide_banner", "-y",
+                        "-protocol_whitelist", "file,pipe",
+                        "-i", target, "-t", "5400", "-ar", "16000", "-ac", "1", "-b:a", "16k",
+                        compressed_target,
+                    ],
                     check=True,
                     capture_output=True,
+                    timeout=120,
                 )
                 if os.path.exists(compressed_target) and os.path.getsize(compressed_target) <= 18_000_000:
                     target = compressed_target

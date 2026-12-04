@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,6 +15,16 @@ from typing import Any, Dict, List, Optional, Tuple
 import psutil
 
 logger = logging.getLogger(__name__)
+
+# Restrict FFmpeg/FFprobe strictly to local file/pipe protocols (prevents SSRF via malicious playlists/containers)
+SAFE_FFMPEG_PROTOCOLS = "file,pipe"
+
+
+def _sanitize_metadata_value(value: str, max_length: int = 120) -> str:
+    """Sanitize untrusted metadata values passed to FFmpeg -metadata flags."""
+    clean = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value).strip()
+    clean = clean.lstrip("-")
+    return clean[:max_length]
 
 
 def kill_process_tree(pid: int) -> None:
@@ -46,6 +57,7 @@ def probe_file_sync(ffprobe_bin: str, file_path: Path) -> Dict[str, Any]:
     cmd = [
         ffprobe_bin or "ffprobe",
         "-v", "quiet",
+        "-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS,
         "-print_format", "json",
         "-show_format",
         "-show_streams",
@@ -172,7 +184,10 @@ async def convert_to_mp4(
 
     cmd = [
         ffmpeg_bin or "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
         "-y",
+        "-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS,
         "-i", str(input_file),
     ]
 
@@ -227,7 +242,10 @@ async def convert_to_mp3(
     bitrate_str = f"{bitrate_kbps}k"
     cmd = [
         ffmpeg_bin or "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
         "-y",
+        "-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS,
         "-i", str(input_file),
         "-vn",  # No video
         "-c:a", "libmp3lame",
@@ -235,9 +253,13 @@ async def convert_to_mp3(
     ]
 
     if title:
-        cmd.extend(["-metadata", f"title={title}"])
+        safe_title = _sanitize_metadata_value(title)
+        if safe_title:
+            cmd.extend(["-metadata", f"title={safe_title}"])
     if artist:
-        cmd.extend(["-metadata", f"artist={artist}"])
+        safe_artist = _sanitize_metadata_value(artist)
+        if safe_artist:
+            cmd.extend(["-metadata", f"artist={safe_artist}"])
 
     cmd.append(str(output_file))
 
@@ -256,7 +278,10 @@ async def extract_thumbnail_jpg(
     """Generate a thumbnail JPG from a video file using ffmpeg."""
     cmd = [
         ffmpeg_bin or "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
         "-y",
+        "-protocol_whitelist", SAFE_FFMPEG_PROTOCOLS,
         "-ss", "00:00:01",
         "-i", str(input_file),
         "-vframes", "1",

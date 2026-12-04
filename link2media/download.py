@@ -27,7 +27,7 @@ from .extract import (
     is_retryable_ytdlp_error,
 )
 from .models import DownloadResult, JobProgress
-from .security import identify_platform, normalize_media_url, sanitize_filename
+from .security import ensure_path_within_dir, identify_platform, normalize_media_url, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +116,7 @@ def run_download_sync(
         custom: Dict[str, Any] = {
             "format": fmt_sel,
             "outtmpl": output_template,
+            "max_filesize": settings.max_download_bytes,
             "progress_hooks": [_hook],
             "postprocessor_hooks": [_pp_hook],
             "overwrites": True,
@@ -168,7 +169,7 @@ def run_download_sync(
                     continue
                 raise FileNotFoundError("Downloaded file could not be located in temp directory.")
 
-        return downloaded_file
+        return ensure_path_within_dir(downloaded_file, temp_dir)
 
     assert last_download_err is not None
     raise last_download_err
@@ -188,8 +189,14 @@ async def execute_download_job(
     """
     Execute full download, conversion, and validation pipeline.
     """
-    job_dir = settings.temp_dir / f"job_{job_id}"
+    safe_job_id = sanitize_filename(job_id, max_length=32)
+    job_dir = settings.temp_dir / f"job_{safe_job_id}"
     job_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(job_dir, 0o700)
+        except OSError:
+            pass
 
     clean_title = sanitize_filename(title)
     output_tmpl = str(job_dir / f"{clean_title}.%(ext)s")
