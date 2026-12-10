@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Optional
 
 from aiogram import Bot, Router
@@ -24,7 +25,7 @@ from ..i18n import SUPPORTED_LANGS, t
 from ..middleware import SlidingWindowRateLimiter
 from ..models import DownloadResult, JobProgress, UserSession
 from ..queue_manager import ActiveJob, QueueManager
-from ..security import generate_secure_id
+from ..security import generate_secure_id, split_telegram_html
 from .keyboards import (
     make_action_keyboard,
     make_audio_bitrates_keyboard,
@@ -34,6 +35,39 @@ from .ui_helpers import StatusUpdater, format_media_card
 
 logger = logging.getLogger(__name__)
 router = Router(name="callbacks")
+
+
+async def _send_html_chunks(
+    message: Optional[object],
+    output_text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> None:
+    """Send long AI HTML output cleanly across balanced Telegram message chunks."""
+    if not message:
+        return
+    chunks = split_telegram_html(output_text, max_len=3900)
+    if not chunks:
+        return
+
+    async def _edit_or_reply(idx: int, chunk: str, kb: Optional[InlineKeyboardMarkup]) -> None:
+        is_first = idx == 0
+        try:
+            if is_first:
+                await message.edit_text(chunk, reply_markup=kb, parse_mode="HTML")  # type: ignore[attr-defined]
+            else:
+                await message.reply(chunk, reply_markup=kb, parse_mode="HTML")  # type: ignore[attr-defined]
+        except TelegramBadRequest:
+            # Safe plain-text fallback if any entity edge case still causes TelegramBadRequest
+            plain = re.sub(r"</?(?:b|i|code)>", "", chunk)
+            if is_first:
+                await message.edit_text(plain, reply_markup=kb)  # type: ignore[attr-defined]
+            else:
+                await message.reply(plain, reply_markup=kb)  # type: ignore[attr-defined]
+
+    last_idx = len(chunks) - 1
+    for i, chunk in enumerate(chunks):
+        kb = reply_markup if i == last_idx else None
+        await _edit_or_reply(i, chunk, kb)
 
 
 async def run_job_pipeline(
@@ -277,10 +311,7 @@ async def handle_callback_query(
                     header = t(lang, "summarize_result_title")
 
             output_text = f"{header}\n\n{result}"
-            if len(output_text) > 4000:
-                output_text = output_text[:3990] + "…"
-            if query.message:
-                await query.message.edit_text(output_text, parse_mode="HTML")
+            await _send_html_chunks(query.message, output_text, reply_markup=None)
         finally:
             await queue_mgr.release_ai(user_id)
         return
@@ -330,6 +361,7 @@ async def handle_callback_query(
                         session.media_info.url,
                         api_key=settings.gemini_api_key,
                         settings=settings,
+                        duration_seconds=session.media_info.duration_seconds,
                     )
 
                 if action_val == "tr":
@@ -356,29 +388,7 @@ async def handle_callback_query(
         finally:
             await queue_mgr.release_ai(user_id)
 
-        if len(output_text) <= 4000:
-            if query.message:
-                await query.message.edit_text(output_text, reply_markup=back_kb, parse_mode="HTML")
-        else:
-            chunks = []
-            curr = output_text
-            while len(curr) > 4000:
-                split_idx = curr.rfind("\n\n", 0, 3950)
-                if split_idx == -1:
-                    split_idx = curr.rfind("\n", 0, 3950)
-                if split_idx == -1:
-                    split_idx = 3950
-                chunks.append(curr[:split_idx].strip())
-                curr = curr[split_idx:].strip()
-            if curr:
-                chunks.append(curr)
-
-            if query.message:
-                await query.message.edit_text(chunks[0], parse_mode="HTML")
-                for chunk in chunks[1:-1]:
-                    await query.message.reply(chunk, parse_mode="HTML")
-                if len(chunks) > 1:
-                    await query.message.reply(chunks[-1], reply_markup=back_kb, parse_mode="HTML")
+        await _send_html_chunks(query.message, output_text, reply_markup=back_kb)
         return
 
     # 2. Main menu choices

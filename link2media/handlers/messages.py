@@ -145,7 +145,7 @@ async def handle_incoming_text(
                 session_id=session_id,
                 user_id=user_id,
                 chat_id=message.chat.id,
-                text=text[:4000],
+                text=text[:12000],
                 created_at=time.time(),
             )
             queue_mgr.store_text_session(session)

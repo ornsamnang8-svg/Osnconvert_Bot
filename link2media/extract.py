@@ -444,51 +444,145 @@ async def extract_media_info(
         return None, "err_internal", str(exc)
 
 
+_NON_SPEECH_CUE_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)")
+
+
+def _clean_subtitle_content(content: str) -> str:
+    """Parse VTT/SRT/TTML subtitle text cleanly, removing cue indices, timestamps, tags, and rolling duplicates."""
+    raw_lines = content.splitlines()
+    lines: List[str] = []
+    for idx, raw_line in enumerate(raw_lines):
+        line = raw_line.strip()
+        next_line = raw_lines[idx + 1].strip() if idx + 1 < len(raw_lines) else ""
+        if (
+            not line
+            or (line.isdigit() and "-->" in next_line)
+            or line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE", "STYLE", "REGION"))
+            or "-->" in line
+        ):
+            continue
+        cleaned = re.sub(r"<[^>]+>", "", line).strip()
+        if not cleaned or (cleaned.isdigit() and "-->" in next_line):
+            continue
+        if lines:
+            prev = lines[-1]
+            if prev == cleaned:
+                continue
+            # YouTube VTT auto-captions frequently repeat previous cue prefixes as rolling lines
+            if cleaned.startswith(prev) and len(cleaned) > len(prev):
+                lines[-1] = cleaned
+                continue
+        lines.append(cleaned)
+
+    return re.sub(r"\s{2,}", " ", " ".join(lines)).strip()
+
+
+def _pick_subtitle_language(
+    subs: Dict[str, Any],
+    auto_subs: Dict[str, Any],
+    orig_lang: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Choose the highest-fidelity subtitle language without preferring broken
+    machine auto-translated 'km' captions over original spoken captions.
+    """
+    manual_keys = [k for k in subs.keys() if k and k.lower() != "live_chat"]
+    if manual_keys:
+        prefs = [k for k in (orig_lang, "km", "en", "en-US", "en-GB") if k]
+        for pref in prefs:
+            if pref in manual_keys:
+                return pref
+        return manual_keys[0]
+
+    auto_keys = list(auto_subs.keys())
+    if not auto_keys:
+        return None
+
+    # Prefer original spoken track keys (e.g. 'en-orig', 'th-orig', or video's own language)
+    orig_candidates = [k for k in auto_keys if k.lower().endswith("-orig") or k.lower() == "orig"]
+    if orig_candidates:
+        return orig_candidates[0]
+    if orig_lang and orig_lang in auto_keys:
+        return orig_lang
+
+    for pref in ("en", "en-US", "en-GB", "en-orig"):
+        if pref in auto_keys:
+            return pref
+    return auto_keys[0]
+
+
+def _is_usable_transcript(transcript: Optional[str], duration_seconds: Optional[int] = None) -> bool:
+    """Verify extracted subtitles contain meaningful dialogue rather than music tags or tiny fragments."""
+    if not transcript:
+        return False
+    speech_only = _NON_SPEECH_CUE_RE.sub("", transcript)
+    alpha_chars = sum(1 for ch in speech_only if ch.isalpha())
+    if alpha_chars < 20:
+        return False
+    # Suspiciously short subtitle on longer videos (e.g. partial 1-line overlay) should trigger full audio transcription
+    if duration_seconds and duration_seconds >= 25 and alpha_chars < 40:
+        return False
+    return True
+
+
 def _extract_transcript_sync(url: str, settings: Optional[Settings] = None) -> Optional[str]:
     """Download and clean subtitles/closed captions for a video URL."""
     target_url = normalize_media_url(url)
+    use_meta_bridge = _needs_meta_redirect_bridge(target_url)
     with tempfile.TemporaryDirectory() as tmpdir:
-        base_opts = _build_ydl_opts(settings, {"skip_download": True})
-        with yt_dlp.YoutubeDL(base_opts) as ydl:
-            try:
-                info = ydl.extract_info(target_url, download=False)
-            except Exception as exc:
-                logger.warning("Failed to extract info for transcript from %s: %s", target_url, exc)
-                return None
+        extra_base: Dict[str, Any] = {"skip_download": True}
+        if use_meta_bridge:
+            extra_base["allowed_extractors"] = list(ALLOWED_YTDLP_EXTRACTORS) + [r"(?i)^generic$"]
+        base_opts = _build_ydl_opts(settings, extra_base)
+
+        info: Optional[Dict[str, Any]] = None
+        for idx, ext_args in enumerate([None] + YOUTUBE_FALLBACK_EXTRACTOR_ARGS):
+            attempt_opts = dict(base_opts)
+            if ext_args:
+                attempt_opts["extractor_args"] = ext_args
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                try:
+                    info = ydl.extract_info(target_url, download=False)
+                    break
+                except Exception as exc:
+                    msg = str(exc)
+                    logger.warning("Failed to extract info for transcript from %s: %s", target_url, msg)
+                    if idx < len(YOUTUBE_FALLBACK_EXTRACTOR_ARGS) and is_retryable_ytdlp_error(msg):
+                        continue
+                    return None
 
         if not info:
             return None
+        if info.get("entries") and len(info["entries"]) == 1:
+            info = info["entries"][0]
 
+        resolved_url = str(info.get("webpage_url") or target_url)
         subs = info.get("subtitles") or {}
         auto_subs = info.get("automatic_captions") or {}
-        all_langs = list(subs.keys()) + list(auto_subs.keys())
-        if not all_langs:
+        orig_lang = info.get("language")
+        duration_val = info.get("duration")
+        duration_sec = int(round(float(duration_val))) if duration_val else None
+
+        target_lang = _pick_subtitle_language(subs, auto_subs, orig_lang)
+        if not target_lang:
             return None
 
-        # Prioritize khmer, english, or first available language
-        target_lang = None
-        for lang in ("km", "en", "en-US", "en-GB", "orig"):
-            if lang in all_langs:
-                target_lang = lang
-                break
-        if not target_lang:
-            target_lang = all_langs[0]
+        dl_custom: Dict[str, Any] = {
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": [target_lang],
+            "outtmpl": os.path.join(tmpdir, "%(id)s.%(ext)s"),
+        }
+        if use_meta_bridge:
+            dl_custom["allowed_extractors"] = list(ALLOWED_YTDLP_EXTRACTORS) + [r"(?i)^generic$"]
+        opts = _build_ydl_opts(settings, dl_custom)
 
-        opts = _build_ydl_opts(
-            settings,
-            {
-                "skip_download": True,
-                "writesubtitles": True,
-                "writeautomaticsub": True,
-                "subtitleslangs": [target_lang],
-                "outtmpl": os.path.join(tmpdir, "%(id)s.%(ext)s"),
-            },
-        )
         with yt_dlp.YoutubeDL(opts) as ydl:
             try:
-                ydl.download([target_url])
+                ydl.download([resolved_url])
             except Exception as exc:
-                logger.warning("Error downloading subtitle for %s: %s", target_url, exc)
+                logger.warning("Error downloading subtitle for %s: %s", resolved_url, exc)
 
         files = [f for f in os.listdir(tmpdir) if f.endswith((".vtt", ".srt", ".ttml"))]
         if not files:
@@ -497,78 +591,129 @@ def _extract_transcript_sync(url: str, settings: Optional[Settings] = None) -> O
         with open(os.path.join(tmpdir, files[0]), "r", encoding="utf-8", errors="replace") as s:
             content = s.read()
 
-        lines: List[str] = []
-        for l in content.splitlines():
-            l = l.strip()
-            if not l or l.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")) or "-->" in l:
-                continue
-            cleaned = re.sub(r"<[^>]+>", "", l).strip()
-            if cleaned and (not lines or lines[-1] != cleaned):
-                lines.append(cleaned)
+        transcript = _clean_subtitle_content(content)
+        if not _is_usable_transcript(transcript, duration_sec):
+            logger.info(
+                "Subtitle track '%s' for %s too sparse (%d chars for %ss video); ignoring for audio fallback",
+                target_lang,
+                target_url,
+                len(transcript),
+                duration_sec,
+            )
+            return None
+        return transcript
 
-        transcript = " ".join(lines).strip()
-        return transcript or None
 
-
-def extract_audio_for_transcription_sync(url: str, settings: Optional[Settings] = None) -> Optional[bytes]:
-    """Download low-bitrate compressed audio stream for AI transcription."""
+def _download_audio_mp3_to_dir(url: str, tmpdir: str, settings: Optional[Settings] = None) -> Optional[str]:
+    """Download best available audio stream (allowing progressive MP4 fallback up to 200MB) as mono MP3."""
     target_url = normalize_media_url(url)
+    use_meta_bridge = _needs_meta_redirect_bridge(target_url)
+    attempt_extras: List[Optional[Dict[str, Any]]] = [None]
+    for ext_args in YOUTUBE_FALLBACK_EXTRACTOR_ARGS:
+        attempt_extras.append({"extractor_args": ext_args})
+
+    downloaded_ok = False
+    max_dl = settings.max_download_bytes if settings else 200_000_000
+    for idx, extra in enumerate(attempt_extras):
+        custom: Dict[str, Any] = {
+            "format": "ba[filesize<=?150M]/ba/b[filesize<=?200M]/b",
+            "max_filesize": max_dl,
+            "outtmpl": os.path.join(tmpdir, "audio.%(ext)s"),
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "32",
+            }],
+            "postprocessor_args": [
+                "-ar", "16000",
+                "-ac", "1",
+            ],
+        }
+        if use_meta_bridge:
+            custom["allowed_extractors"] = list(ALLOWED_YTDLP_EXTRACTORS) + [r"(?i)^generic$"]
+        if extra:
+            custom.update(extra)
+        opts = _build_ydl_opts(settings, custom)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            try:
+                ydl.download([target_url])
+                downloaded_ok = True
+                break
+            except Exception as exc:
+                msg = str(exc)
+                logger.warning(
+                    "Failed to download audio for transcription (attempt %d/%d) from %s: %s",
+                    idx + 1,
+                    len(attempt_extras),
+                    target_url,
+                    msg,
+                )
+                if not is_retryable_ytdlp_error(msg):
+                    break
+
+    if not downloaded_ok:
+        return None
+    files = [f for f in os.listdir(tmpdir) if f.endswith(".mp3")]
+    if not files:
+        return None
+    return os.path.join(tmpdir, files[0])
+
+
+def extract_audio_chunks_for_transcription_sync(
+    url: str,
+    settings: Optional[Settings] = None,
+    chunk_seconds: int = 480,
+    max_chunks: int = 12,
+) -> List[bytes]:
+    """
+    Download audio stream and split long audio into ordered <=8-minute MP3 chunks
+    so Gemini transcribes every spoken sentence faithfully without skipping the middle or end.
+    """
+    import subprocess
+
     ffmpeg_bin = (settings.ffmpeg_path if settings and settings.ffmpeg_path else "ffmpeg")
     with tempfile.TemporaryDirectory() as tmpdir:
-        attempt_extras: List[Optional[Dict[str, Any]]] = [None]
-        for ext_args in YOUTUBE_FALLBACK_EXTRACTOR_ARGS:
-            attempt_extras.append({"extractor_args": ext_args})
+        target = _download_audio_mp3_to_dir(url, tmpdir, settings)
+        if not target or not os.path.exists(target):
+            return []
 
-        downloaded_ok = False
-        for idx, extra in enumerate(attempt_extras):
-            custom: Dict[str, Any] = {
-                "format": "ba/b",
-                "max_filesize": 50_000_000,
-                "outtmpl": os.path.join(tmpdir, "audio.%(ext)s"),
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "32",
-                }],
-                "postprocessor_args": [
-                    "-ar", "16000",
-                    "-ac", "1",
-                ],
-            }
-            if extra:
-                custom.update(extra)
-            opts = _build_ydl_opts(settings, custom)
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                try:
-                    ydl.download([target_url])
-                    downloaded_ok = True
-                    break
-                except Exception as exc:
-                    msg = str(exc)
-                    logger.warning(
-                        "Failed to download audio for transcription (attempt %d/%d) from %s: %s",
-                        idx + 1,
-                        len(attempt_extras),
-                        target_url,
-                        msg,
-                    )
-                    if not is_retryable_ytdlp_error(msg):
-                        break
+        file_size = os.path.getsize(target)
+        # 8 minutes of 32kbps mono MP3 is ~1.92 MB; segment if file exceeds 2.2 MB
+        if file_size > 2_200_000:
+            chunk_pattern = os.path.join(tmpdir, "chunk_%03d.mp3")
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg_bin, "-nostdin", "-hide_banner", "-y",
+                        "-protocol_whitelist", "file,pipe",
+                        "-i", target,
+                        "-f", "segment", "-segment_time", str(chunk_seconds),
+                        "-ar", "16000", "-ac", "1", "-b:a", "24k",
+                        chunk_pattern,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=180,
+                )
+                chunk_files = sorted(
+                    os.path.join(tmpdir, f)
+                    for f in os.listdir(tmpdir)
+                    if f.startswith("chunk_") and f.endswith(".mp3")
+                )[:max_chunks]
+                chunks: List[bytes] = []
+                for cf in chunk_files:
+                    if os.path.getsize(cf) <= 18_000_000:
+                        with open(cf, "rb") as f:
+                            chunks.append(f.read())
+                if chunks:
+                    return chunks
+            except Exception as exc:
+                logger.warning("Failed to segment long audio for transcription: %s", exc)
 
-        if not downloaded_ok:
-            return None
-
-        files = [f for f in os.listdir(tmpdir) if f.endswith(".mp3")]
-        if not files:
-            return None
-
-        target = os.path.join(tmpdir, files[0])
-        # If audio exceeds 18MB, downsample to 16k mono and trim up to 90 minutes
-        if os.path.getsize(target) > 18_000_000:
-            logger.info("Audio file exceeds 18MB, optimizing for AI transcription...")
+        # Fallback: single audio chunk (compressing to 16k if >18 MB)
+        if file_size > 18_000_000:
             compressed_target = os.path.join(tmpdir, "audio_compressed.mp3")
             try:
-                import subprocess
                 subprocess.run(
                     [
                         ffmpeg_bin, "-nostdin", "-hide_banner", "-y",
@@ -587,42 +732,149 @@ def extract_audio_for_transcription_sync(url: str, settings: Optional[Settings] 
 
         if os.path.getsize(target) > 18_000_000:
             logger.warning("Audio file too large for inline AI transcription (%d bytes)", os.path.getsize(target))
-            return None
+            return []
 
         with open(target, "rb") as f:
-            return f.read()
+            return [f.read()]
+
+
+def extract_audio_for_transcription_sync(url: str, settings: Optional[Settings] = None) -> Optional[bytes]:
+    """Download compressed audio stream (first chunk if segmented) for AI transcription."""
+    chunks = extract_audio_chunks_for_transcription_sync(url, settings=settings, max_chunks=1)
+    return chunks[0] if chunks else None
+
+
+def extract_video_frames_for_ocr_sync(
+    url: str,
+    settings: Optional[Settings] = None,
+    duration_seconds: Optional[int] = None,
+    max_frames: int = 10,
+) -> List[bytes]:
+    """
+    Visual fallback: download a lightweight preview video and extract evenly spaced
+    JPEG keyframes for reading on-screen story text when audio contains no speech.
+    """
+    import subprocess
+
+    target_url = normalize_media_url(url)
+    use_meta_bridge = _needs_meta_redirect_bridge(target_url)
+    ffmpeg_bin = (settings.ffmpeg_path if settings and settings.ffmpeg_path else "ffmpeg")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        custom: Dict[str, Any] = {
+            "format": "best[height<=480][filesize<=?25M]/worstvideo[filesize<=?25M]/best[filesize<=?25M]/b",
+            "max_filesize": 30_000_000,
+            "outtmpl": os.path.join(tmpdir, "clip.%(ext)s"),
+        }
+        if use_meta_bridge:
+            custom["allowed_extractors"] = list(ALLOWED_YTDLP_EXTRACTORS) + [r"(?i)^generic$"]
+        opts = _build_ydl_opts(settings, custom)
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([target_url])
+        except Exception as exc:
+            logger.warning("Visual OCR video download skipped for %s: %s", target_url, exc)
+            return []
+
+        video_files = [
+            os.path.join(tmpdir, f)
+            for f in os.listdir(tmpdir)
+            if not f.endswith((".part", ".ytdl", ".tmp", ".jpg"))
+        ]
+        if not video_files:
+            return []
+
+        video_path = video_files[0]
+        dur = max(1, duration_seconds or 30)
+        fps_expr = f"{max_frames}/{dur}" if dur > max_frames else "1"
+        frame_pattern = os.path.join(tmpdir, "frame_%02d.jpg")
+
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_bin, "-nostdin", "-hide_banner", "-y",
+                    "-protocol_whitelist", "file,pipe",
+                    "-i", video_path,
+                    "-vf", f"fps={fps_expr},scale='min(640,iw)':-2",
+                    "-frames:v", str(max_frames),
+                    "-q:v", "4",
+                    frame_pattern,
+                ],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+        except Exception as exc:
+            logger.warning("Failed to extract keyframes for visual OCR: %s", exc)
+            return []
+
+        frame_paths = sorted(
+            os.path.join(tmpdir, f)
+            for f in os.listdir(tmpdir)
+            if f.startswith("frame_") and f.endswith(".jpg")
+        )[:max_frames]
+        frames: List[bytes] = []
+        for fp in frame_paths:
+            if os.path.getsize(fp) <= 1_500_000:
+                with open(fp, "rb") as f:
+                    frames.append(f.read())
+        return frames
 
 
 async def extract_video_transcript(
     url: str,
     api_key: Optional[str] = None,
-    timeout: int = 180,
+    timeout: int = 300,
     settings: Optional[Settings] = None,
+    duration_seconds: Optional[int] = None,
 ) -> Optional[str]:
-    """Asynchronously extract video spoken transcript from subtitles or via AI audio transcription."""
-    # 1. Try subtitles first (fastest, supports any video length including 10+ hours)
+    """Asynchronously extract full video story via subtitles, chunked audio transcription, or visual frame OCR."""
+    # 1. Try manual/original subtitles first (fastest, supports multi-hour videos)
     try:
         transcript = await asyncio.wait_for(
             asyncio.to_thread(_extract_transcript_sync, url, settings),
-            timeout=25,
+            timeout=30,
         )
         if transcript:
             return transcript
     except Exception as exc:
         logger.warning("Subtitles extraction failed for %s: %s", url, exc)
 
-    # 2. Fallback: extract compressed audio and transcribe using Gemini audio API
+    # 2. Fallback: extract ordered audio chunks and transcribe via Gemini audio API
     if api_key:
         try:
-            audio_bytes = await asyncio.wait_for(
-                asyncio.to_thread(extract_audio_for_transcription_sync, url, settings),
-                timeout=120,
+            audio_chunks = await asyncio.wait_for(
+                asyncio.to_thread(extract_audio_chunks_for_transcription_sync, url, settings),
+                timeout=150,
             )
-            if audio_bytes:
-                from .ai_service import transcribe_audio_bytes
-                return await transcribe_audio_bytes(audio_bytes, api_key, timeout_seconds=120)
+            if audio_chunks:
+                from .ai_service import transcribe_audio_chunks
+                audio_text = await transcribe_audio_chunks(audio_chunks, api_key, timeout_per_chunk=120)
+                if audio_text:
+                    cleaned_speech = _NON_SPEECH_CUE_RE.sub("", audio_text)
+                    if sum(1 for ch in cleaned_speech if ch.isalpha()) >= 4:
+                        return audio_text
         except Exception as exc:
             logger.warning("Audio transcription fallback failed for %s: %s", url, exc)
+
+        # 3. Last-resort visual/OCR fallback for silent or music-only Reels/Shorts with on-screen text
+        if not duration_seconds or duration_seconds <= 180:
+            try:
+                frames = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        extract_video_frames_for_ocr_sync,
+                        url,
+                        settings,
+                        duration_seconds,
+                    ),
+                    timeout=90,
+                )
+                if frames:
+                    from .ai_service import transcribe_video_frames
+                    return await transcribe_video_frames(frames, api_key, timeout_seconds=90)
+            except Exception as exc:
+                logger.warning("Visual frame OCR fallback failed for %s: %s", url, exc)
 
     return None
 

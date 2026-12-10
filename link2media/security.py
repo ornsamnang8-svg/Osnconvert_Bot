@@ -494,6 +494,76 @@ def sanitize_telegram_html(text: str) -> str:
     return "".join(out_parts)
 
 
+_HTML_TOKEN_RE = re.compile(r"<(/?)(b|i|code)>|&[a-zA-Z0-9#]+;", re.IGNORECASE)
+
+
+def split_telegram_html(text: str, max_len: int = 3900) -> list[str]:
+    """
+    Split Telegram HTML cleanly into chunks <= max_len without breaking HTML tags
+    or entities, automatically closing open tags at chunk ends and reopening them.
+    """
+    if not text:
+        return []
+    if len(text) <= max_len:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    carry_stack: list[str] = []
+
+    while remaining:
+        prefix = "".join(f"<{tag}>" for tag in carry_stack)
+        # Reserve generous space for prefix and potential closing tags
+        budget = max(200, max_len - len(prefix) - 32)
+        if len(remaining) <= budget:
+            chunk_body = remaining
+            remaining = ""
+        else:
+            split_idx = remaining.rfind("\n\n", 0, budget)
+            if split_idx == -1 or split_idx < budget // 3:
+                split_idx = remaining.rfind("\n", 0, budget)
+            if split_idx == -1 or split_idx < budget // 3:
+                split_idx = remaining.rfind(" ", 0, budget)
+            if split_idx == -1 or split_idx == 0:
+                split_idx = budget
+
+            # Avoid splitting inside an HTML tag (<...>) or entity (&...;)
+            last_lt = remaining.rfind("<", 0, split_idx)
+            last_gt = remaining.rfind(">", 0, split_idx)
+            if last_lt > last_gt:
+                split_idx = last_lt
+            last_amp = remaining.rfind("&", max(0, split_idx - 12), split_idx)
+            last_semi = remaining.rfind(";", max(0, split_idx - 12), split_idx)
+            if last_amp > last_semi:
+                split_idx = last_amp
+            if split_idx <= 0:
+                split_idx = budget
+
+            chunk_body = remaining[:split_idx].rstrip()
+            remaining = remaining[split_idx:].lstrip()
+
+        # Track tag stack across chunk_body starting from carry_stack
+        stack = list(carry_stack)
+        for m in _HTML_TOKEN_RE.finditer(chunk_body):
+            tag = m.group(2)
+            if not tag:
+                continue  # HTML entity
+            tag_lower = tag.lower()
+            is_close = bool(m.group(1))
+            if not is_close:
+                stack.append(tag_lower)
+            elif stack and stack[-1] == tag_lower:
+                stack.pop()
+
+        closing = "".join(f"</{tag}>" for tag in reversed(stack))
+        full_chunk = f"{prefix}{chunk_body}{closing}".strip()
+        if full_chunk:
+            chunks.append(full_chunk)
+        carry_stack = stack
+
+    return chunks
+
+
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """Scrub tokens, API keys, and embedded credentials from log lines or error strings."""
     if not text:
